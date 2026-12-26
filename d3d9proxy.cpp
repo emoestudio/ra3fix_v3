@@ -937,7 +937,25 @@ static void FlushPerfWindow(LARGE_INTEGER now)
 static void PollLuaBenchFromPresent();
 static void PollAptCliFromPresent();
 static void PollLanExtRuleFromPresent();
-static void HandleAptCliExtRule(const char* args);
+static bool HandleAptCliExtRule(const char* args);
+
+struct EnhancerExtRuleSnapshot {
+    bool  enhLoaded;
+    bool  abiOk;
+    bool  liveOk;
+    DWORD count;
+    DWORD cachedSW;
+    DWORD cachedPVE;
+    char  vSW[16];
+    char  vPVE[16];
+    char  vOre[16];
+    char  vCheat[24];
+    char  vAI[24];
+    bool  active;
+    DWORD seq;
+    DWORD appliedSeq;
+};
+static void ReadEnhancerExtRuleSnapshot(EnhancerExtRuleSnapshot* out, DWORD frame);
 
 static BYTE __fastcall HookedPresentWrap(void* self, void* /*edx*/, int arg)
 {
@@ -1036,11 +1054,19 @@ static void* GetMainObjectsLuaState()
     }
 }
 
-static bool ReadTextFileLimited(const char* path, char* buf, DWORD maxLen, DWORD* outLen)
+static bool ReadTextFileLimited(const char* path, char* buf, DWORD maxLen, DWORD* outLen, bool* outTruncated = NULL)
 {
+    if (outTruncated) *outTruncated = false;
+    if (!buf || maxLen < 2) return false;
     HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER fsz;
+    if (GetFileSizeEx(f, &fsz) && fsz.QuadPart >= (LONGLONG)maxLen) {
+        CloseHandle(f);
+        if (outTruncated) *outTruncated = true;
+        return false;
+    }
     DWORD got = 0;
     BOOL ok = ReadFile(f, buf, maxLen - 1, &got, NULL);
     CloseHandle(f);
@@ -1051,6 +1077,7 @@ static bool ReadTextFileLimited(const char* path, char* buf, DWORD maxLen, DWORD
         memmove(buf, buf + 3, got - 2);
         got -= 3;
     }
+    if (got == 0) return false;
     if (outLen) *outLen = got;
     return true;
 }
@@ -1352,15 +1379,158 @@ static HWND GetGameMainHwnd()
     return g_cachedGameHwnd;
 }
 
-static void HandleAptCliLanStatus(DWORD frame, DWORD mode)
+static DWORD g_aptCmdBatchSeq = 0;
+static char  g_aptCmdLastResult[32] = "idle";
+static char  g_aptCmdLastId[48] = "";
+static char  g_aptCurBatchId[48] = "";
+static bool  g_aptBatchActive = false;
+static bool  g_aptBatchHadError = false;
+static DWORD g_lastStatusJsonTick = 0;
+static bool  g_statusJsonDirty = false;
+static DWORD g_statusJsonErrLogTick = 0;
+
+static void SanitizeJsonAscii(const char* src, char* dst, size_t dstCap)
 {
-    DWORD theLan = 0;
-    __try { theLan = *(DWORD*)0x00CE3A80; } __except (EXCEPTION_EXECUTE_HANDLER) { theLan = 0; }
+    if (!dst || dstCap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 1 < dstCap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c >= 0x20 && c <= 0x7E && c != '"' && c != '\\') {
+            dst[j++] = (char)c;
+        }
+    }
+    dst[j] = '\0';
+}
+
+static bool WriteStatusJson(DWORD frame, DWORD mode, DWORD cmdSeq, const char* cmdResult, const char* cmdId)
+{
+    DWORD theLan = 0, theNetwork = 0, theAptUI = 0;
+    __try { theLan     = *(DWORD*)0x00CE3A80; } __except (EXCEPTION_EXECUTE_HANDLER) { theLan = 0; }
+    __try { theNetwork = *(DWORD*)0x00CE3A8C; } __except (EXCEPTION_EXECUTE_HANDLER) { theNetwork = 0; }
+    __try { theAptUI   = *(DWORD*)0x00CEBD54; } __except (EXCEPTION_EXECUTE_HANDLER) { theAptUI = 0; }
+
     HWND hwnd = GetGameMainHwnd();
     RECT rc = {0, 0, 0, 0};
     if (hwnd) GetClientRect(hwnd, &rc);
-    Log("AptCli LAN_STATUS: TheLAN=0x%08X frame=%u mode=%u desync=%ld hwnd=0x%p client=%ldx%ld",
-        theLan, frame, mode, InterlockedCompareExchange(&g_desyncCount, 0, 0),
+    LONG clientW = rc.right - rc.left;
+    LONG clientH = rc.bottom - rc.top;
+    LONG desync  = InterlockedCompareExchange(&g_desyncCount, 0, 0);
+
+    EnhancerExtRuleSnapshot snap;
+    ReadEnhancerExtRuleSnapshot(&snap, frame);
+
+    char sRes[32], sId[48], sSW[16], sPVE[16], sOre[16], sCheat[24], sAI[24];
+    SanitizeJsonAscii(cmdResult ? cmdResult : "idle", sRes, sizeof(sRes));
+    SanitizeJsonAscii(cmdId ? cmdId : "",             sId,  sizeof(sId));
+    SanitizeJsonAscii(snap.vSW,    sSW,    sizeof(sSW));
+    SanitizeJsonAscii(snap.vPVE,   sPVE,   sizeof(sPVE));
+    SanitizeJsonAscii(snap.vOre,   sOre,   sizeof(sOre));
+    SanitizeJsonAscii(snap.vCheat, sCheat, sizeof(sCheat));
+    SanitizeJsonAscii(snap.vAI,    sAI,    sizeof(sAI));
+
+    char jsonBuf[1024];
+    int n = FmtBuf(jsonBuf, sizeof(jsonBuf),
+        "{\n"
+        "  \"pid\": %lu,\n"
+        "  \"tickMs\": %lu,\n"
+        "  \"frame\": %lu,\n"
+        "  \"mode\": %lu,\n"
+        "  \"theLan\": \"0x%08X\",\n"
+        "  \"theNetwork\": \"0x%08X\",\n"
+        "  \"theAptUI\": \"0x%08X\",\n"
+        "  \"desync\": %ld,\n"
+        "  \"clientW\": %ld,\n"
+        "  \"clientH\": %ld,\n"
+        "  \"lastCmdSeq\": %lu,\n"
+        "  \"lastCmdId\": \"%s\",\n"
+        "  \"lastCmdResult\": \"%s\",\n"
+        "  \"extRule\": {\n"
+        "    \"enabled\": %d,\n"
+        "    \"enhLoaded\": %d,\n"
+        "    \"liveOk\": %d,\n"
+        "    \"active\": %d,\n"
+        "    \"seq\": %lu,\n"
+        "    \"appliedSeq\": %lu,\n"
+        "    \"count\": %lu,\n"
+        "    \"cachedSW\": %lu,\n"
+        "    \"cachedPVE\": %lu,\n"
+        "    \"sw\": \"%s\",\n"
+        "    \"pve\": \"%s\",\n"
+        "    \"ore\": \"%s\",\n"
+        "    \"cheat\": \"%s\",\n"
+        "    \"aiCheat\": \"%s\"\n"
+        "  }\n"
+        "}\n",
+        (unsigned long)GetCurrentProcessId(),
+        (unsigned long)GetTickCount(),
+        (unsigned long)frame,
+        (unsigned long)mode,
+        (unsigned int)theLan,
+        (unsigned int)theNetwork,
+        (unsigned int)theAptUI,
+        (long)desync,
+        (long)clientW,
+        (long)clientH,
+        (unsigned long)cmdSeq,
+        sId,
+        sRes,
+        g_cfgLanExtRule ? 1 : 0,
+        snap.enhLoaded ? 1 : 0,
+        snap.liveOk ? 1 : 0,
+        snap.active ? 1 : 0,
+        (unsigned long)snap.seq,
+        (unsigned long)snap.appliedSeq,
+        (unsigned long)snap.count,
+        (unsigned long)snap.cachedSW,
+        (unsigned long)snap.cachedPVE,
+        sSW, sPVE, sOre, sCheat, sAI);
+    if (n <= 0 || n >= (int)sizeof(jsonBuf) - 1) return false;
+
+    char tmpPath[MAX_PATH], dstPath[MAX_PATH];
+    int tmpLen = FmtBuf(tmpPath, sizeof(tmpPath), "%sRA3Fix_status.json.tmp", g_dllDir);
+    int dstLen = FmtBuf(dstPath, sizeof(dstPath), "%sRA3Fix_status.json",     g_dllDir);
+    if (tmpLen <= 0 || tmpLen >= MAX_PATH - 1 || dstLen <= 0 || dstLen >= MAX_PATH - 1) return false;
+
+    HANDLE hf = CreateFileA(tmpPath, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    BOOL wOk = WriteFile(hf, jsonBuf, (DWORD)n, &written, NULL);
+    CloseHandle(hf);
+    if (!wOk || written != (DWORD)n) return false;
+    if (!MoveFileExA(tmpPath, dstPath, MOVEFILE_REPLACE_EXISTING)) {
+        DWORD err = GetLastError();
+        DWORD nowTick = GetTickCount();
+        if ((DWORD)(nowTick - g_statusJsonErrLogTick) >= 5000) {
+            g_statusJsonErrLogTick = nowTick;
+            Log("AptCli: WriteStatusJson MoveFileExA failed err=%lu (will retry)", err);
+        }
+        return false;
+    }
+    return true;
+}
+
+static void PublishStatusJson(DWORD frame, DWORD mode, DWORD now)
+{
+    if (WriteStatusJson(frame, mode, g_aptCmdBatchSeq, g_aptCmdLastResult, g_aptCmdLastId)) {
+        g_statusJsonDirty = false;
+    } else {
+        g_statusJsonDirty = true;
+    }
+    g_lastStatusJsonTick = now;
+}
+
+static void HandleAptCliLanStatus(DWORD frame, DWORD mode)
+{
+    DWORD theLan = 0, theNetwork = 0;
+    __try { theLan     = *(DWORD*)0x00CE3A80; } __except (EXCEPTION_EXECUTE_HANDLER) { theLan = 0; }
+    __try { theNetwork = *(DWORD*)0x00CE3A8C; } __except (EXCEPTION_EXECUTE_HANDLER) { theNetwork = 0; }
+    HWND hwnd = GetGameMainHwnd();
+    RECT rc = {0, 0, 0, 0};
+    if (hwnd) GetClientRect(hwnd, &rc);
+    Log("AptCli LAN_STATUS: TheLAN=0x%08X TheNet=0x%08X frame=%u mode=%u desync=%ld hwnd=0x%p client=%ldx%ld",
+        theLan, theNetwork, frame, mode, InterlockedCompareExchange(&g_desyncCount, 0, 0),
         hwnd, rc.right - rc.left, rc.bottom - rc.top);
     HandleAptCliExtRule("STATUS");
 }
@@ -1369,91 +1539,138 @@ static void PollAptCliFromPresent()
 {
     if (InterlockedCompareExchange(&g_inAptCli, 1, 0) != 0) return;
 
-    DWORD frame = 0, mode = 0;
-    GetGameFrameAndMode(&frame, &mode);
-    bool inActiveMp = (IsMultiplayerMode(mode) && frame > 0);
+    __try {
+        DWORD frame = 0, mode = 0;
+        GetGameFrameAndMode(&frame, &mode);
+        bool inActiveMp = (IsMultiplayerMode(mode) && frame > 0);
 
-    DWORD now = GetTickCount();
+        DWORD now = GetTickCount();
 
-    if (!g_aptQueuePos) {
-        if ((DWORD)(now - g_lastAptPollTick) >= 250) {
-            g_lastAptPollTick = now;
-            char cmdPath[MAX_PATH], donePath[MAX_PATH];
-            FmtBuf(cmdPath,  sizeof(cmdPath),  "%sRA3Apt_cmd.txt",      g_dllDir);
-            FmtBuf(donePath, sizeof(donePath), "%sRA3Apt_cmd.txt.done", g_dllDir);
-            if (GetFileAttributesA(cmdPath) != INVALID_FILE_ATTRIBUTES) {
-                if (!MoveFileExA(cmdPath, donePath, MOVEFILE_REPLACE_EXISTING)) {
-                    Log("AptCli: claim MoveFileExA failed err=%lu (skipping)", GetLastError());
-                } else {
-                    DWORD len = 0;
-                    if (ReadTextFileLimited(donePath, g_aptQueueBuf, sizeof(g_aptQueueBuf), &len)) {
-                        g_aptQueuePos = g_aptQueueBuf;
-                        g_aptNextTick = now;
-                        Log("AptCli: claimed & queued %u bytes from RA3Apt_cmd.txt", len);
+        if (!g_aptQueuePos) {
+            if ((DWORD)(now - g_lastAptPollTick) >= 250) {
+                g_lastAptPollTick = now;
+                char cmdPath[MAX_PATH], donePath[MAX_PATH];
+                int cLen = FmtBuf(cmdPath,  sizeof(cmdPath),  "%sRA3Apt_cmd.txt",      g_dllDir);
+                int dLen = FmtBuf(donePath, sizeof(donePath), "%sRA3Apt_cmd.txt.done", g_dllDir);
+                if (cLen > 0 && cLen < MAX_PATH - 1 && dLen > 0 && dLen < MAX_PATH - 1 &&
+                    GetFileAttributesA(cmdPath) != INVALID_FILE_ATTRIBUTES) {
+                    if (!MoveFileExA(cmdPath, donePath, MOVEFILE_REPLACE_EXISTING)) {
+                        Log("AptCli: claim MoveFileExA failed err=%lu (skipping)", GetLastError());
+                    } else {
+                        DWORD len = 0;
+                        bool truncated = false;
+                        if (ReadTextFileLimited(donePath, g_aptQueueBuf, sizeof(g_aptQueueBuf), &len, &truncated)) {
+                            g_aptQueuePos = g_aptQueueBuf;
+                            g_aptNextTick = now;
+                            g_aptBatchActive = true;
+                            g_aptBatchHadError = false;
+                            g_aptCurBatchId[0] = '\0';
+                            Log("AptCli: claimed & queued %u bytes from RA3Apt_cmd.txt", len);
+                        } else {
+                            g_aptCmdBatchSeq++;
+                            g_aptCmdLastId[0] = '\0';
+                            lstrcpynA(g_aptCmdLastResult, truncated ? "truncated" : "empty_or_read_error",
+                                      sizeof(g_aptCmdLastResult));
+                            Log("AptCli: rejected RA3Apt_cmd.txt (%s)", g_aptCmdLastResult);
+                            PublishStatusJson(frame, mode, now);
+                        }
                     }
                 }
             }
         }
-    }
 
-    if (g_aptQueuePos && (int)(now - g_aptNextTick) >= 0) {
-        while (*g_aptQueuePos == '\r' || *g_aptQueuePos == '\n' || *g_aptQueuePos == ' ' || *g_aptQueuePos == '\t')
-            g_aptQueuePos++;
-        if (*g_aptQueuePos == '\0') {
-            g_aptQueuePos = NULL;
-        } else {
-            char* line = g_aptQueuePos;
-            char* eol = line;
-            while (*eol && *eol != '\r' && *eol != '\n') eol++;
-            if (*eol) { *eol = '\0'; g_aptQueuePos = eol + 1; }
-            else      { g_aptQueuePos = eol; }
-
-            if (line[0] == '#' || line[0] == ';') {
-                // skip comment
-            } else if (_stricmp(line, "LAN STATUS") == 0 || _stricmp(line, "STATUS") == 0) {
-                HandleAptCliLanStatus(frame, mode);
-                g_aptNextTick = now + 50;
-            } else if (inActiveMp) {
-                if (InterlockedCompareExchange(&g_aptMpBlockLogged, 1, 0) == 0) {
-                    Log("AptCli: BLOCKED during active multiplayer match (gameMode=%u frame=%u)", mode, frame);
-                }
+        if (g_aptQueuePos && (int)(now - g_aptNextTick) >= 0) {
+            while (*g_aptQueuePos == '\r' || *g_aptQueuePos == '\n' || *g_aptQueuePos == ' ' || *g_aptQueuePos == '\t')
+                g_aptQueuePos++;
+            if (*g_aptQueuePos == '\0') {
                 g_aptQueuePos = NULL;
-            } else if (strncmp(line, "SLEEP ", 6) == 0) {
-                int ms = atoi(line + 6);
-                if (ms < 0) ms = 0;
-                if (ms > 10000) ms = 10000;
-                g_aptNextTick = now + (DWORD)ms;
-                Log("AptCli: SLEEP %dms", ms);
-            } else if (strncmp(line, "EXTRULE", 7) == 0 &&
-                       (line[7] == ' ' || line[7] == '\t' || line[7] == '|' || line[7] == '\0')) {
-                const char* args = line[7] ? (line + 8) : "";
-                while (*args == ' ' || *args == '\t') args++;
-                HandleAptCliExtRule(args);
-                g_aptNextTick = now + 80;
-            } else {
-                const char* cmd = line;
-                const char* arg = "";
-                char* sep = strchr(line, '|');
-                if (sep) { *sep = '\0'; arg = sep + 1; }
-                DWORD aptObj = 0;
-                __try { aptObj = *(DWORD*)0x00CEBD54; } __except (EXCEPTION_EXECUTE_HANDLER) { aptObj = 0; }
-                if (aptObj) {
-                    __try {
-                        PFN_AptDispatch fn = (PFN_AptDispatch)0x008E6340;
-                        fn(cmd, arg);
-                        Log("AptCli: exec cmd='%s' arg='%s'", cmd, arg);
-                    } __except (EXCEPTION_EXECUTE_HANDLER) {
-                        Log("AptCli: EXCEPTION 0x%08X on cmd='%s'", GetExceptionCode(), cmd);
-                    }
-                } else {
-                    Log("AptCli: SKIP (TheAptUI NULL) cmd='%s'", cmd);
+                if (g_aptBatchActive) {
+                    g_aptBatchActive = false;
+                    g_aptCmdBatchSeq++;
+                    lstrcpynA(g_aptCmdLastId, g_aptCurBatchId, sizeof(g_aptCmdLastId));
+                    lstrcpynA(g_aptCmdLastResult, g_aptBatchHadError ? "error" : "ok", sizeof(g_aptCmdLastResult));
+                    PublishStatusJson(frame, mode, now);
                 }
-                g_aptNextTick = now + 80;
+            } else {
+                char* line = g_aptQueuePos;
+                char* eol = line;
+                while (*eol && *eol != '\r' && *eol != '\n') eol++;
+                if (*eol) { *eol = '\0'; g_aptQueuePos = eol + 1; }
+                else      { g_aptQueuePos = eol; }
+
+                if (line[0] == '#' || line[0] == ';') {
+                    // skip comment
+                } else if (strncmp(line, "BATCH ", 6) == 0) {
+                    if (g_aptCurBatchId[0] == '\0') {
+                        const char* idStr = line + 6;
+                        while (*idStr == ' ' || *idStr == '\t') idStr++;
+                        SanitizeJsonAscii(idStr, g_aptCurBatchId, sizeof(g_aptCurBatchId));
+                    } else {
+                        g_aptBatchHadError = true;
+                        Log("AptCli: rejected duplicate BATCH header in active batch");
+                    }
+                } else if (_stricmp(line, "LAN STATUS") == 0 || _stricmp(line, "STATUS") == 0) {
+                    HandleAptCliLanStatus(frame, mode);
+                    g_aptNextTick = now + 50;
+                } else if (inActiveMp) {
+                    if (InterlockedCompareExchange(&g_aptMpBlockLogged, 1, 0) == 0) {
+                        Log("AptCli: BLOCKED during active multiplayer match (gameMode=%u frame=%u)", mode, frame);
+                    }
+                    g_aptQueuePos = NULL;
+                    if (g_aptBatchActive) {
+                        g_aptBatchActive = false;
+                        g_aptCmdBatchSeq++;
+                        lstrcpynA(g_aptCmdLastId, g_aptCurBatchId, sizeof(g_aptCmdLastId));
+                        lstrcpynA(g_aptCmdLastResult, "blocked_mp", sizeof(g_aptCmdLastResult));
+                        PublishStatusJson(frame, mode, now);
+                    }
+                } else if (strncmp(line, "SLEEP ", 6) == 0) {
+                    int ms = atoi(line + 6);
+                    if (ms < 0) ms = 0;
+                    if (ms > 10000) ms = 10000;
+                    g_aptNextTick = now + (DWORD)ms;
+                    Log("AptCli: SLEEP %dms", ms);
+                } else if (strncmp(line, "EXTRULE", 7) == 0 &&
+                           (line[7] == ' ' || line[7] == '\t' || line[7] == '|' || line[7] == '\0')) {
+                    const char* args = line[7] ? (line + 8) : "";
+                    while (*args == ' ' || *args == '\t') args++;
+                    if (!HandleAptCliExtRule(args)) {
+                        g_aptBatchHadError = true;
+                    }
+                    g_aptNextTick = now + 80;
+                } else {
+                    const char* cmd = line;
+                    const char* arg = "";
+                    char* sep = strchr(line, '|');
+                    if (sep) { *sep = '\0'; arg = sep + 1; }
+                    DWORD aptObj = 0;
+                    __try { aptObj = *(DWORD*)0x00CEBD54; } __except (EXCEPTION_EXECUTE_HANDLER) { aptObj = 0; }
+                    if (aptObj) {
+                        __try {
+                            PFN_AptDispatch fn = (PFN_AptDispatch)0x008E6340;
+                            fn(cmd, arg);
+                            Log("AptCli: exec cmd='%s' arg='%s'", cmd, arg);
+                        } __except (EXCEPTION_EXECUTE_HANDLER) {
+                            g_aptBatchHadError = true;
+                            Log("AptCli: EXCEPTION 0x%08X on cmd='%s'", GetExceptionCode(), cmd);
+                        }
+                    } else {
+                        g_aptBatchHadError = true;
+                        Log("AptCli: SKIP (TheAptUI NULL) cmd='%s'", cmd);
+                    }
+                    g_aptNextTick = now + 80;
+                }
             }
         }
-    }
 
-    InterlockedExchange(&g_inAptCli, 0);
+        // Periodic status refresh (also retries failed publish quickly within 50ms, and runs during SLEEP)
+        if ((g_statusJsonDirty && (DWORD)(now - g_lastStatusJsonTick) >= 50) ||
+            (DWORD)(now - g_lastStatusJsonTick) >= 2000) {
+            PublishStatusJson(frame, mode, now);
+        }
+    } __finally {
+        InterlockedExchange(&g_inAptCli, 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3208,7 +3425,17 @@ static int WSAAPI HookedBind(SOCKET s, const struct sockaddr* name, int namelen)
     const sockaddr_in* sin = (const sockaddr_in*)name;
     WORD port = Swap16(sin->sin_port);
     DWORD reqIp = sin->sin_addr.s_addr;
-    bool isLanPort = (port >= 8086 && port <= 8093);
+    // Cover both LAN Lobby (8086..8093) and LAN Match P2P UDP sockets (base+8+slot = 8094..8106)
+    bool isUdp = false;
+    if (g_pfnGetsockopt) {
+        int sockType = 0;
+        int optLen = sizeof(sockType);
+        if (g_pfnGetsockopt(s, SOL_SOCKET, SO_TYPE, (char*)&sockType, &optLen) == 0 &&
+            sockType == SOCK_DGRAM) {
+            isUdp = true;
+        }
+    }
+    bool isLanPort = isUdp && (port >= 8086 && port <= 8106);
 
     DWORD targetIp = reqIp;
     bool rewrote = false;
@@ -3335,7 +3562,8 @@ static DWORD            g_extRuleLastRxSeq = 0;
 static DWORD            g_extRuleLastRxIp = 0;
 static volatile LONG    g_extRuleThreadStarted = 0;
 static volatile LONG    g_extRuleStop = 0;
-static const WORD       RA3_EXT_RULE_SIDEBAND_PORT = 8095;
+// Dedicated sideband UDP port outside RA3 LAN lobby (8086..8093) AND LAN match P2P (8094..8106)
+static const WORD       RA3_EXT_RULE_SIDEBAND_PORT = 18095;
 static HMODULE          g_enhVerifiedMod = NULL;
 static bool             g_enhAbiMismatchLogged = false;
 
@@ -3688,25 +3916,53 @@ static bool ApplyExtRulesToEnhancer(bool logAlways)
     return ok;
 }
 
-static void LogEnhancerExtRuleStatus()
+static EnhancerExtRuleSnapshot g_cachedExtRuleSnap = {};
+
+static void ReadEnhancerExtRuleSnapshot(EnhancerExtRuleSnapshot* out, DWORD frame)
 {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+
+    ExtRuleState st;
+    EnterCriticalSection(&g_extRuleLock);
+    st = g_extRule;
+    LeaveCriticalSection(&g_extRuleLock);
+
+    if (!g_cfgLanExtRule) {
+        out->active     = st.active;
+        out->seq        = st.seq;
+        out->appliedSeq = st.appliedSeq;
+        return;
+    }
+
+    // Never acquire EnhancerCorona's mutex on the render thread mid-match (frame > 0):
+    // return the cached lobby snapshot only if its seq/appliedSeq still matches live state.
+    if (frame > 0) {
+        *out = g_cachedExtRuleSnap;
+        if (g_cachedExtRuleSnap.seq != st.seq || g_cachedExtRuleSnap.appliedSeq != st.appliedSeq) {
+            out->liveOk = false;
+        }
+        out->active     = st.active;
+        out->seq        = st.seq;
+        out->appliedSeq = st.appliedSeq;
+        return;
+    }
+
+    out->active     = st.active;
+    out->seq        = st.seq;
+    out->appliedSeq = st.appliedSeq;
+
     HMODULE hEnh = GetModuleHandleA("EnhancerCorona.dll");
-    if (!hEnh) {
-        Log("LanExtRule STATUS: EnhancerCorona.dll not loaded");
-        return;
-    }
-    if (!VerifyEnhancerCoronaAbi(hEnh)) {
-        Log("LanExtRule STATUS: EnhancerCorona.dll ABI mismatch");
-        return;
-    }
+    if (!hEnh) return;
+    out->enhLoaded = true;
+    if (!VerifyEnhancerCoronaAbi(hEnh)) return;
+    out->abiOk = true;
+
     BYTE* enhBase = (BYTE*)hEnh;
     CoronaMtxFn mtxLock   = (CoronaMtxFn)(enhBase + 0x002E3D15);
     CoronaMtxFn mtxUnlock = (CoronaMtxFn)(enhBase + 0x002E3D79);
     void* coronaMtx       = (void*)(enhBase + 0x0047345C);
 
-    char vCheat[24] = "", vAI[24] = "", vSW[24] = "", vPVE[24] = "", vOre[24] = "";
-    DWORD count = 0;
-    DWORD cachedSW = 0, cachedPVE = 0;
     bool ok = false;
     bool locked = false;
 
@@ -3720,19 +3976,20 @@ static void LogEnhancerExtRuleStatus()
             DWORD idxSW      = *(DWORD*)(enhBase + 0x00473418);
             DWORD idxPVE     = *(DWORD*)(enhBase + 0x004734B4);
             DWORD idxOre     = *(DWORD*)(enhBase + 0x0047361C);
-            cachedSW         = *(DWORD*)(enhBase + 0x0047A71C);
-            cachedPVE        = *(DWORD*)(enhBase + 0x0047A7A4);
+            out->cachedSW    = *(DWORD*)(enhBase + 0x0047A71C);
+            out->cachedPVE   = *(DWORD*)(enhBase + 0x0047A7A4);
             if (vecBegin != 0 && vecEnd > vecBegin && ((vecEnd - vecBegin) % 24) == 0) {
-                count = (vecEnd - vecBegin) / 24;
-                if (count >= 5 && count <= 256 &&
-                    idxCheat < count && idxAICheat < count && idxSW < count && idxPVE < count && idxOre < count) {
+                out->count = (vecEnd - vecBegin) / 24;
+                if (out->count >= 5 && out->count <= 256 &&
+                    idxCheat < out->count && idxAICheat < out->count &&
+                    idxSW < out->count && idxPVE < out->count && idxOre < out->count) {
                     const BYTE* arr = (const BYTE*)vecBegin;
-                    ReadMsvcStdStringSafe(arr + idxCheat   * 24, vCheat, sizeof(vCheat));
-                    ReadMsvcStdStringSafe(arr + idxAICheat * 24, vAI,    sizeof(vAI));
-                    ReadMsvcStdStringSafe(arr + idxSW      * 24, vSW,    sizeof(vSW));
-                    ReadMsvcStdStringSafe(arr + idxPVE     * 24, vPVE,   sizeof(vPVE));
-                    ReadMsvcStdStringSafe(arr + idxOre     * 24, vOre,   sizeof(vOre));
-                    ok = true;
+                    bool r1 = ReadMsvcStdStringSafe(arr + idxCheat   * 24, out->vCheat, sizeof(out->vCheat));
+                    bool r2 = ReadMsvcStdStringSafe(arr + idxAICheat * 24, out->vAI,    sizeof(out->vAI));
+                    bool r3 = ReadMsvcStdStringSafe(arr + idxSW      * 24, out->vSW,    sizeof(out->vSW));
+                    bool r4 = ReadMsvcStdStringSafe(arr + idxPVE     * 24, out->vPVE,   sizeof(out->vPVE));
+                    bool r5 = ReadMsvcStdStringSafe(arr + idxOre     * 24, out->vOre,   sizeof(out->vOre));
+                    ok = (r1 && r2 && r3 && r4 && r5);
                 }
             }
         }
@@ -3742,19 +3999,34 @@ static void LogEnhancerExtRuleStatus()
     if (locked) {
         __try { mtxUnlock(coronaMtx); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
+    out->liveOk = ok;
+    if (ok) {
+        g_cachedExtRuleSnap = *out;
+    }
+}
 
-    if (!ok) {
-        Log("LanExtRule STATUS: g_ruleValues not initialized (count=%u)", count);
+static void LogEnhancerExtRuleStatus()
+{
+    DWORD frame = 0, mode = 0;
+    GetGameFrameAndMode(&frame, &mode);
+    EnhancerExtRuleSnapshot snap;
+    ReadEnhancerExtRuleSnapshot(&snap, frame);
+    if (!snap.enhLoaded) {
+        Log("LanExtRule STATUS: EnhancerCorona.dll not loaded");
+        return;
+    }
+    if (!snap.abiOk) {
+        Log("LanExtRule STATUS: EnhancerCorona.dll ABI mismatch");
+        return;
+    }
+    if (!snap.liveOk) {
+        Log("LanExtRule STATUS: g_ruleValues not initialized (count=%u)", snap.count);
         return;
     }
 
-    ExtRuleState st;
-    EnterCriticalSection(&g_extRuleLock);
-    st = g_extRule;
-    LeaveCriticalSection(&g_extRuleLock);
-
     Log("LanExtRule STATUS: live EnhancerCorona.dll sw=%s(cache=%u) pve=%s(cache=%u) ore=%s cheat=%s ai=%s (count=%u active=%d seq=%u appliedSeq=%u)",
-        vSW, cachedSW, vPVE, cachedPVE, vOre, vCheat, vAI, count, st.active ? 1 : 0, st.seq, st.appliedSeq);
+        snap.vSW, snap.cachedSW, snap.vPVE, snap.cachedPVE, snap.vOre, snap.vCheat, snap.vAI,
+        snap.count, snap.active ? 1 : 0, snap.seq, snap.appliedSeq);
 }
 
 static void PollLanExtRuleFromPresent()
@@ -3780,17 +4052,21 @@ static void PollLanExtRuleFromPresent()
     }
 }
 
-static void HandleAptCliExtRule(const char* args)
+static bool HandleAptCliExtRule(const char* args)
 {
     if (!args || !args[0] || _stricmp(args, "STATUS") == 0) {
         LogEnhancerExtRuleStatus();
-        return;
+        return true;
+    }
+    if (!g_cfgLanExtRule) {
+        Log("LanExtRule: rejected EXTRULE because LanExtRule=0 in RA3Fix.ini");
+        return false;
     }
     DWORD frame = 0, mode = 0;
     GetGameFrameAndMode(&frame, &mode);
     if (frame > 0) {
         Log("LanExtRule: rejected EXTRULE while frame=%u > 0 (lockstep safety)", frame);
-        return;
+        return false;
     }
     if (_stricmp(args, "RESET") == 0) {
         DWORD selfIp = GetPrimaryLanIpNet();
@@ -3806,15 +4082,20 @@ static void HandleAptCliExtRule(const char* args)
         g_extRule.isOriginator = true;
         LeaveCriticalSection(&g_extRuleLock);
         InterlockedExchange(&g_extRuleDirty, 1);
-        ApplyExtRulesToEnhancer(true);
-        return;
+        return ApplyExtRulesToEnhancer(true);
     }
 
     char buf[256];
+    if (strlen(args) >= sizeof(buf)) {
+        Log("LanExtRule: rejected overlong EXTRULE args (len >= %u)", (unsigned)sizeof(buf));
+        return false;
+    }
     lstrcpynA(buf, args, sizeof(buf));
     DWORD selfIp = GetPrimaryLanIpNet();
     bool any = false;
+    bool invalid = false;
     EnterCriticalSection(&g_extRuleLock);
+    ExtRuleState tmp = g_extRule;
     char* p = buf;
     while (*p) {
         while (*p == ' ' || *p == '\t' || *p == ',' || *p == ';' || *p == '|') p++;
@@ -3823,42 +4104,53 @@ static void HandleAptCliExtRule(const char* args)
         while (*p && *p != ' ' && *p != '\t' && *p != ',' && *p != ';' && *p != '|') p++;
         if (*p) *p++ = '\0';
         char* eq = strchr(tok, '=');
-        if (!eq) continue;
+        if (!eq) { invalid = true; continue; }
         *eq = '\0';
         const char* k = tok;
         const char* v = eq + 1;
         int bv = 0;
         if (_stricmp(k, "DisableSuperWeapon") == 0 || _stricmp(k, "SW") == 0) {
-            if (ParseStrictBoolArg(v, &bv)) { g_extRule.disableSW = bv; any = true; }
+            if (ParseStrictBoolArg(v, &bv)) { tmp.disableSW = bv; any = true; }
+            else invalid = true;
         } else if (_stricmp(k, "CoronaPVE") == 0 || _stricmp(k, "PVE") == 0) {
-            if (ParseStrictBoolArg(v, &bv)) { g_extRule.coronaPVE = bv; any = true; }
+            if (ParseStrictBoolArg(v, &bv)) { tmp.coronaPVE = bv; any = true; }
+            else invalid = true;
         } else if (_stricmp(k, "ScatterOre") == 0 || _stricmp(k, "Ore") == 0) {
-            if (ParseStrictBoolArg(v, &bv)) { g_extRule.scatterOre = bv; any = true; }
+            if (ParseStrictBoolArg(v, &bv)) { tmp.scatterOre = bv; any = true; }
+            else invalid = true;
         } else if (_stricmp(k, "CheatMultiplier") == 0 || _stricmp(k, "Cheat") == 0) {
             if (IsValidRuleNumStr(v, 11)) {
-                lstrcpynA(g_extRule.cheatMult, v, sizeof(g_extRule.cheatMult));
+                lstrcpynA(tmp.cheatMult, v, sizeof(tmp.cheatMult));
                 any = true;
+            } else {
+                invalid = true;
             }
         } else if (_stricmp(k, "AICheatMultiplier") == 0 || _stricmp(k, "AICheat") == 0) {
             if (IsValidRuleNumStr(v, 11)) {
-                lstrcpynA(g_extRule.aiCheatMult, v, sizeof(g_extRule.aiCheatMult));
+                lstrcpynA(tmp.aiCheatMult, v, sizeof(tmp.aiCheatMult));
                 any = true;
+            } else {
+                invalid = true;
             }
+        } else {
+            invalid = true;
         }
     }
-    if (any) {
-        g_extRule.seq++;
-        g_extRule.originatorIp = selfIp;
-        g_extRule.active = true;
-        g_extRule.isOriginator = true;
+    if (any && !invalid) {
+        tmp.seq++;
+        tmp.originatorIp = selfIp;
+        tmp.active = true;
+        tmp.isOriginator = true;
+        g_extRule = tmp;
     }
     LeaveCriticalSection(&g_extRuleLock);
 
-    if (any) {
+    if (any && !invalid) {
         InterlockedExchange(&g_extRuleDirty, 1);
-        ApplyExtRulesToEnhancer(true);
+        return ApplyExtRulesToEnhancer(true);
     } else {
-        Log("LanExtRule: unrecognized EXTRULE args='%s'", args);
+        Log("LanExtRule: rejected/unrecognized EXTRULE args='%s'", args);
+        return false;
     }
 }
 

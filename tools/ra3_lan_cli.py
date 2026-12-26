@@ -240,12 +240,13 @@ def cmd_ext_rule(args):
     if args.src_port > 0:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((args.src_ip, args.src_port))
+    bound_port = sock.getsockname()[1]
     for i in range(args.repeat):
         sock.sendto(pkt, (args.dst_ip, args.dst_port))
         print(
             f"[ra3_lan_cli] Sent RA3EXTR1 #{i+1}/{args.repeat} ({len(pkt)}B) seq={args.seq} "
             f"sw={args.disable_sw} pve={args.pve} ore={args.scatter_ore} cheat={args.cheat} ai={args.ai_cheat} "
-            f"{args.src_ip}:{args.src_port} -> {args.dst_ip}:{args.dst_port}",
+            f"{args.src_ip}:{bound_port} -> {args.dst_ip}:{args.dst_port}",
             flush=True,
         )
         if i + 1 < args.repeat:
@@ -314,7 +315,7 @@ def main():
 
     p_l = sub.add_parser("listen")
     p_l.add_argument("--bind-ip", default="0.0.0.0")
-    p_l.add_argument("--port", type=int, default=8086)
+    p_l.add_argument("--port", type=int, default=None, help="UDP port (default: 18095 with --only-ext-rule, else 8086)")
     p_l.add_argument("--duration", type=float, default=15.0)
     p_l.add_argument("--out", default="TEST_RESULTS/phase3a_lan_capture.json")
     p_l.add_argument("--only-ext-rule", action="store_true")
@@ -338,14 +339,16 @@ def main():
     p_e.add_argument("--cheat", default="1.0")
     p_e.add_argument("--ai-cheat", default="-1.0")
     p_e.add_argument("--src-ip", default="192.168.31.145")
-    p_e.add_argument("--src-port", type=int, default=8086)
+    p_e.add_argument("--src-port", type=int, default=0)
     p_e.add_argument("--dst-ip", default="192.168.31.255")
-    p_e.add_argument("--dst-port", type=int, default=8086)
+    p_e.add_argument("--dst-port", type=int, default=18095)
     p_e.add_argument("--repeat", type=int, default=3)
     p_e.add_argument("--interval", type=float, default=0.5)
 
     args = ap.parse_args()
     if args.cmd == "listen":
+        if args.port is None:
+            args.port = 18095 if args.only_ext_rule else 8086
         sys.exit(cmd_listen(args))
     elif args.cmd == "announce-peer":
         sys.exit(cmd_announce_peer(args))
