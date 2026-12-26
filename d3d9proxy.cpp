@@ -419,22 +419,21 @@ static void FormatAddrWithModule(DWORD addr, char* out, int outSize)
     out[outSize - 1] = '\0';
 }
 
+static volatile LONG g_resumeFailCount = 0;
+static volatile LONG g_resumeFirstErr  = 0;
+
 static void ResumeAndCloseThreads(HANDLE* suspended, int nSusp)
 {
-    int failedCount = 0;
-    DWORD firstErr = 0;
     for (int i = 0; i < nSusp; i++) {
         if (ResumeThread(suspended[i]) == (DWORD)-1) {
-            if (failedCount == 0) firstErr = GetLastError();
-            failedCount++;
+            DWORD err = GetLastError();
+            if (InterlockedIncrement(&g_resumeFailCount) == 1) {
+                InterlockedExchange(&g_resumeFirstErr, (LONG)err);
+            }
         }
     }
     for (int i = 0; i < nSusp; i++) {
         CloseHandle(suspended[i]);
-    }
-    if (failedCount > 0) {
-        Log("SuspendOtherThreadsAndPatch: ResumeThread failed for %d/%d thread(s) (firstErr=%u)",
-            failedCount, nSusp, firstErr);
     }
 }
 
@@ -702,7 +701,7 @@ static bool ValidatePeImportDir(BYTE* base, IMAGE_IMPORT_DESCRIPTOR** impOut,
             return false;
         }
         DWORD maxBytes = sizeOfImage - dir.VirtualAddress;
-        if (dir.Size > 0 && dir.Size < maxBytes) {
+        if (dir.Size < maxBytes) {
             maxBytes = dir.Size;
         }
         if (maxBytes < sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
