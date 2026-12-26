@@ -1,0 +1,3985 @@
+// ============================================================================
+// RA3Fix v3.4 - d3d9 proxy DLL for Red Alert 3 (1.12.3444.25830 + Corona Mod)
+//
+// Fix 1: AptTarget::SetNext walk guard (RVA 0x201620, 7B) -- ABI-safe int* out,
+//        RangeWritable check, rate-limited logging + MP DESYNC_SUSPECT tag.
+// Fix 2: MSVCR80!exit / _exit / abort IAT hook -> forensic log/dump + Terminate.
+// Fix 3: StateMachine UAF guard with verified 1.12.3444.25830 RVAs:
+//        - StateMachine::~StateMachine @ RVA 0x209990 (7B) + active-dtor guard
+//        - StateMachine::internalSetState+0x59 @ RVA 0x209B79 (14B check, 35B patch)
+// Feature 4: Optional DXVK chaining (<dll_dir>\d3d9_dxvk.dll) + CCD0 + HighPrio.
+// Feature 5: Engine-native PresentWrap (RVA 0x5C6480, 5B) frame-time telemetry
+//            to RA3Fix_perf.csv + main-thread heartbeat for HangWatchdog.
+// Feature 6: Optional Lua 4.0.1 VM capture & logic-thread stress-test runner
+//            (hard-blocked in multiplayer game modes).
+// Feature 7: Optional APT command logger (R1 0x518D20, R2 0x518DE0, R3 0x519040)
+//            & main-thread CLI injector (hard-blocked in active MP matches).
+// Feature 8: PathfindOpt (RVA 0x28ED00, 17B) -- lockstep-safe early-exit in
+//            sub_68E960 cell-occupant scan + telemetry counters.
+// Feature 9: DesyncLog (RVA 0x204498, 5B) + Per-Frame CRC Ring Buffer
+//            (RVA 0x226782, 6B) -- rate-limited multiplayer CRC mismatch
+//            forensics (localCRC / remoteCRC / MXCSR / FPCW / 256-frame dump).
+// Feature 10: CrashDiag + MiniDump + 32-bit VA Watermark (hysteresis) + HangWatchdog.
+// Feature 15: LanNicFix (ws2_32 IAT gethostbyname + sendto) -- filters virtual
+//             NICs / honors LanBindIP and rewrites 255.255.255.255 broadcasts
+//             to the target NIC's subnet-directed broadcast.
+// ============================================================================
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <windows.h>
+#include <dbghelp.h>
+#include <intrin.h>
+#include <xmmintrin.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static HMODULE g_self = NULL;
+static HMODULE g_realD3D9 = NULL;
+typedef void* (WINAPI *PFN_Direct3DCreate9)(unsigned int sdk);
+typedef HRESULT (WINAPI *PFN_Direct3DCreate9Ex)(unsigned int sdk, void** out);
+static PFN_Direct3DCreate9 g_realCreate9 = NULL;
+static PFN_Direct3DCreate9Ex g_realCreate9Ex = NULL;
+
+static char g_dllDir[MAX_PATH] = {0};
+static int g_cfgChainDXVK = 1;
+static int g_cfgBindCCD0 = 1;
+static int g_cfgHighPrio = 1;
+static int g_cfgEnableSMFix = 1;
+static int g_cfgPerfLog = 0;
+static int g_cfgLuaBench = 0;
+static int g_cfgLuaBenchIntervalMs = 1000;
+static int g_cfgLuaBenchLoop = 0;
+static int g_cfgAptLog = 0;
+static int g_cfgAptCli = 0;
+static int g_cfgPathfindOpt = 1;
+static int g_cfgHashOpt = 1;
+static int g_cfgSapPairOpt = 1;
+static int g_cfgAllocBinOpt = 1;
+static int g_cfgPfOverlapOpt = 1;
+static int g_cfgLanNicFix = 1;
+static int g_cfgLanFilterVirtual = 1;
+static char g_cfgLanBindIP[64] = {0};
+static int g_cfgActivePairOpt = 1;
+static int g_cfgDesyncLog = 1;
+static int g_cfgCrashDiag = 1;
+static int g_cfgHangWatchdogSec = 20;
+
+static volatile LONG g_setNextSkips = 0;
+static volatile LONG g_smUafPrevented = 0;
+static volatile LONG g_smFrameExhausted = 0;
+static volatile LONG g_luaExecCount = 0;
+static volatile LONG g_pfEarlyExits = 0;
+static volatile LONG g_pfMisses = 0;
+static volatile LONG g_pfMemoHits = 0;
+static volatile LONG g_pfMemoMisses = 0;
+static volatile DWORD g_pfCellGen = 1;
+static volatile LONG g_desyncCount = 0;
+static volatile LONG g_dumpSeq = 0;
+static volatile LONG g_luaMpBlockLogged = 0;
+static volatile LONG g_aptMpBlockLogged = 0;
+
+static volatile DWORD g_mainThreadId = 0;
+static volatile LONG  g_presentSeq = 0;
+static volatile DWORD g_lastPresentTick = 0;
+static volatile LONG  g_mainStackGuarDone = 0;
+
+static int FmtBuf(char* dst, size_t cap, const char* fmt, ...)
+{
+    if (!dst || cap == 0) return 0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = _vsnprintf(dst, cap - 1, fmt, ap);
+    va_end(ap);
+    dst[cap - 1] = '\0';
+    return (n < 0 || (size_t)n >= cap) ? (int)(cap - 1) : n;
+}
+
+static void InitDllDir(HMODULE hMod)
+{
+    DWORD n = GetModuleFileNameA(hMod, g_dllDir, MAX_PATH);
+    while (n > 0 && g_dllDir[n - 1] != '\\') g_dllDir[--n] = 0;
+}
+
+static void LoadConfig()
+{
+    char ini[MAX_PATH];
+    FmtBuf(ini, sizeof(ini), "%sRA3Fix.ini", g_dllDir);
+    g_cfgChainDXVK          = GetPrivateProfileIntA("RA3Fix", "ChainDXVK", 1, ini);
+    g_cfgBindCCD0           = GetPrivateProfileIntA("RA3Fix", "BindCCD0", 1, ini);
+    g_cfgHighPrio           = GetPrivateProfileIntA("RA3Fix", "HighPriority", 1, ini);
+    g_cfgEnableSMFix        = GetPrivateProfileIntA("RA3Fix", "EnableSMFix", 1, ini);
+    g_cfgPerfLog            = GetPrivateProfileIntA("RA3Fix", "PerfLog", 0, ini);
+    g_cfgLuaBench           = GetPrivateProfileIntA("RA3Fix", "LuaBench", 0, ini);
+    g_cfgLuaBenchIntervalMs = GetPrivateProfileIntA("RA3Fix", "LuaBenchIntervalMs", 1000, ini);
+    g_cfgLuaBenchLoop       = GetPrivateProfileIntA("RA3Fix", "LuaBenchLoop", 0, ini);
+    g_cfgAptLog             = GetPrivateProfileIntA("RA3Fix", "AptLog", 0, ini);
+    g_cfgAptCli             = GetPrivateProfileIntA("RA3Fix", "AptCli", 0, ini);
+    g_cfgPathfindOpt        = GetPrivateProfileIntA("RA3Fix", "PathfindOpt", 1, ini);
+    g_cfgHashOpt            = GetPrivateProfileIntA("RA3Fix", "HashOpt", 1, ini);
+    g_cfgSapPairOpt         = GetPrivateProfileIntA("RA3Fix", "SapPairOpt", 1, ini);
+    g_cfgAllocBinOpt        = GetPrivateProfileIntA("RA3Fix", "AllocBinOpt", 1, ini);
+    g_cfgPfOverlapOpt       = GetPrivateProfileIntA("RA3Fix", "PfOverlapOpt", 1, ini);
+    g_cfgLanNicFix          = GetPrivateProfileIntA("RA3Fix", "LanNicFix", 1, ini);
+    g_cfgLanFilterVirtual   = GetPrivateProfileIntA("RA3Fix", "LanFilterVirtual", 1, ini);
+    GetPrivateProfileStringA("RA3Fix", "LanBindIP", "", g_cfgLanBindIP, sizeof(g_cfgLanBindIP), ini);
+    g_cfgActivePairOpt      = GetPrivateProfileIntA("RA3Fix", "ActivePairOpt", 1, ini);
+    g_cfgDesyncLog          = GetPrivateProfileIntA("RA3Fix", "DesyncLog", 1, ini);
+    g_cfgCrashDiag          = GetPrivateProfileIntA("RA3Fix", "CrashDiag", 1, ini);
+    g_cfgHangWatchdogSec    = GetPrivateProfileIntA("RA3Fix", "HangWatchdogSec", 20, ini);
+    if (g_cfgLuaBenchIntervalMs < 100) g_cfgLuaBenchIntervalMs = 100;
+    if (g_cfgHangWatchdogSec < 0) g_cfgHangWatchdogSec = 0;
+}
+
+static void LogToFile(const char* fileName, const char* fmt, va_list ap)
+{
+    char line[896];
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    int off = FmtBuf(line, sizeof(line), "[%04u-%02u-%02u %02u:%02u:%02u.%03u] ",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    if (off > 0 && (size_t)off < sizeof(line) - 3) {
+        _vsnprintf(line + off, sizeof(line) - (size_t)off - 3, fmt, ap);
+    }
+    line[sizeof(line) - 3] = '\0';
+    lstrcatA(line, "\r\n");
+
+    char path[MAX_PATH];
+    FmtBuf(path, sizeof(path), "%s%s", g_dllDir, fileName);
+    HANDLE f = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD w;
+        WriteFile(f, line, (DWORD)lstrlenA(line), &w, NULL);
+        CloseHandle(f);
+    }
+}
+
+static void Log(const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    LogToFile("RA3Fix.log", fmt, ap);
+    va_end(ap);
+}
+
+static void LogHang(const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    LogToFile("RA3Fix_hang.log", fmt, ap);
+    va_end(ap);
+}
+
+static bool RangeReadable(DWORD addr, DWORD size)
+{
+    if (!addr || !size) return false;
+    MEMORY_BASIC_INFORMATION mbi;
+    while (size) {
+        if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi))) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
+        DWORD regionEnd = (DWORD)((BYTE*)mbi.BaseAddress + mbi.RegionSize);
+        DWORD chunk = regionEnd - addr;
+        if (chunk >= size) return true;
+        addr += chunk;
+        size -= chunk;
+    }
+    return true;
+}
+
+static bool RangeWritable(DWORD addr, DWORD size)
+{
+    if (!addr || !size) return false;
+    MEMORY_BASIC_INFORMATION mbi;
+    const DWORD writeMask = PAGE_READWRITE | PAGE_WRITECOPY |
+                            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    while (size) {
+        if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi))) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
+        if ((mbi.Protect & writeMask) == 0) return false;
+        DWORD regionEnd = (DWORD)((BYTE*)mbi.BaseAddress + mbi.RegionSize);
+        DWORD chunk = regionEnd - addr;
+        if (chunk >= size) return true;
+        addr += chunk;
+        size -= chunk;
+    }
+    return true;
+}
+
+static void GetGameFrameAndMode(DWORD* frameOut, DWORD* modeOut)
+{
+    DWORD frame = 0, mode = 0;
+    __try {
+        DWORD gl = *(DWORD*)0x00CD8CE4;
+        if (gl && RangeReadable(gl, 0x14C)) {
+            frame = *(DWORD*)(gl + 0x50);
+            mode  = *(DWORD*)(gl + 0x148);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        frame = 0;
+        mode = 0;
+    }
+    if (frameOut) *frameOut = frame;
+    if (modeOut)  *modeOut  = mode;
+}
+
+static DWORD GetCurrentGameFrame()
+{
+    DWORD frame = 0;
+    GetGameFrameAndMode(&frame, NULL);
+    return frame;
+}
+
+static DWORD GetCurrentGameMode()
+{
+    DWORD mode = 0;
+    GetGameFrameAndMode(NULL, &mode);
+    return mode;
+}
+
+static bool IsMultiplayerMode(DWORD mode)
+{
+    // Exact set checked by DesyncCheck @ 0x00604478..0x0060448A
+    return (mode == 1 || mode == 4 || mode == 6 || mode == 7);
+}
+
+static void ReadFpControlWords(DWORD* mxcsrOut, WORD* fpcwOut)
+{
+    DWORD mx = 0;
+    WORD cw = 0;
+    __try {
+        mx = _mm_getcsr();
+        __asm fnstcw cw
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (mxcsrOut) *mxcsrOut = mx;
+    if (fpcwOut)  *fpcwOut  = cw;
+}
+
+static void QueryVirtualMemoryStats(SIZE_T* totalFreeOut, SIZE_T* largestFreeOut)
+{
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    BYTE* cur = (BYTE*)si.lpMinimumApplicationAddress;
+    BYTE* hi  = (BYTE*)si.lpMaximumApplicationAddress;
+    SIZE_T totalFree = 0;
+    SIZE_T largestFree = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    while (cur < hi) {
+        if (!VirtualQuery(cur, &mbi, sizeof(mbi)) || mbi.RegionSize == 0) break;
+        if (mbi.State == MEM_FREE) {
+            totalFree += mbi.RegionSize;
+            if (mbi.RegionSize > largestFree) largestFree = mbi.RegionSize;
+        }
+        BYTE* next = (BYTE*)mbi.BaseAddress + mbi.RegionSize;
+        if (next <= cur) break;
+        cur = next;
+    }
+    if (totalFreeOut) *totalFreeOut = totalFree;
+    if (largestFreeOut) *largestFreeOut = largestFree;
+}
+
+static void FormatAddrWithModule(DWORD addr, char* out, int outSize)
+{
+    HMODULE hMod = NULL;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)(DWORD_PTR)addr, &hMod) && hMod) {
+        char modPath[MAX_PATH] = {0};
+        GetModuleFileNameA(hMod, modPath, MAX_PATH);
+        const char* base = modPath;
+        for (const char* p = modPath; *p; p++) {
+            if (*p == '\\' || *p == '/') base = p + 1;
+        }
+        _snprintf(out, (size_t)outSize, "%s+0x%06X", base, addr - (DWORD)hMod);
+    } else {
+        _snprintf(out, (size_t)outSize, "0x%08X", addr);
+    }
+    out[outSize - 1] = '\0';
+}
+
+static bool AtomicWriteJmp(void* target, void* dest, int patchLen)
+{
+    BYTE* t = (BYTE*)target;
+    DWORD addr = (DWORD)target;
+    DWORD alignedAddr = addr & ~7u;
+    int off = (int)(addr - alignedAddr);
+
+    BYTE jmp5[5];
+    jmp5[0] = 0xE9;
+    *(DWORD*)(jmp5 + 1) = (DWORD)dest - (addr + 5);
+
+    if (off + 5 <= 8) {
+        // Single 8-byte aligned CAS covers the entire 5-byte JMP atomically
+        volatile long long* slot = (volatile long long*)alignedAddr;
+        bool ok = false;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            long long oldVal = *slot;
+            BYTE buf[8];
+            memcpy(buf, &oldVal, 8);
+            memcpy(buf + off, jmp5, 5);
+            int endInQword = off + patchLen;
+            if (endInQword > 8) endInQword = 8;
+            for (int i = off + 5; i < endInQword; i++) buf[i] = 0x90;
+            long long newVal = 0;
+            memcpy(&newVal, buf, 8);
+            if (_InterlockedCompareExchange64(slot, newVal, oldVal) == oldVal) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) return false;
+        int tailStart = 8 - off;
+        for (int i = tailStart; i < patchLen; i++) t[i] = 0x90;
+        return true;
+    }
+
+    // Fallback when 5-byte JMP straddles an 8-byte boundary
+    memcpy(t, jmp5, 5);
+    for (int i = 5; i < patchLen; i++) t[i] = 0x90;
+    return true;
+}
+
+static bool InstallInlineHook(void* target, void* hookFn, int copyLen, void** origOut)
+{
+    if (copyLen < 5 || copyLen > 16) return false;
+    DWORD alignedAddr = ((DWORD)target) & ~7u;
+    SIZE_T protLen = (SIZE_T)(((DWORD)target - alignedAddr) + (DWORD)(copyLen < 8 ? 8 : copyLen) + 8);
+    if (!RangeReadable(alignedAddr, (DWORD)protLen)) return false;
+    BYTE* tramp = (BYTE*)VirtualAlloc(NULL, 32, MEM_COMMIT | MEM_RESERVE,
+                                      PAGE_EXECUTE_READWRITE);
+    if (!tramp) return false;
+
+    DWORD oldProt;
+    if (!VirtualProtect((void*)alignedAddr, protLen, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        return false;
+    }
+    memcpy(tramp, target, (SIZE_T)copyLen);
+    tramp[copyLen] = 0xE9;
+    *(DWORD*)(tramp + copyLen + 1) =
+        (DWORD)target + (DWORD)copyLen - ((DWORD)tramp + (DWORD)copyLen + 5);
+    *origOut = tramp;
+
+    bool patched = AtomicWriteJmp(target, hookFn, copyLen);
+
+    VirtualProtect((void*)alignedAddr, protLen, oldProt, &oldProt);
+    FlushInstructionCache(GetCurrentProcess(), (void*)alignedAddr, protLen);
+    if (!patched) {
+        *origOut = NULL;
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        return false;
+    }
+    return true;
+}
+
+static bool InstallRawJmp(void* target, void* detourFn, int patchLen)
+{
+    if (patchLen < 5) return false;
+    DWORD alignedAddr = ((DWORD)target) & ~7u;
+    SIZE_T protLen = (SIZE_T)(((DWORD)target - alignedAddr) + (DWORD)(patchLen < 8 ? 8 : patchLen));
+    if (!RangeReadable(alignedAddr, (DWORD)protLen)) return false;
+    DWORD oldProt;
+    if (!VirtualProtect((void*)alignedAddr, protLen, PAGE_EXECUTE_READWRITE, &oldProt))
+        return false;
+    bool patched = AtomicWriteJmp(target, detourFn, patchLen);
+    VirtualProtect((void*)alignedAddr, protLen, oldProt, &oldProt);
+    FlushInstructionCache(GetCurrentProcess(), (void*)alignedAddr, protLen);
+    return patched;
+}
+
+// Forward declaration for Fix 2 -> CrashDiag minidump integration
+static void WriteMiniDumpSafe(EXCEPTION_POINTERS* ep, const char* tag);
+
+// ---------------------------------------------------------------------------
+// Fix 1: AptTarget::SetNext walk guard (RVA 0x201620, 7B)
+//   Verified ABI: void __thiscall SetNext(void* self, int* outParam)
+//   Narrow SEH to validation reads only; never wrap g_origSetNext in __try.
+// ---------------------------------------------------------------------------
+typedef void (__thiscall *PFN_SetNext)(void* self, int* outParam);
+static PFN_SetNext g_origSetNext = NULL;
+
+static void LogSetNextSkip(const char* fmt, ...)
+{
+    LONG cnt = InterlockedIncrement(&g_setNextSkips);
+    if (cnt <= 20 || (cnt % 100) == 0) {
+        DWORD frame = 0, mode = 0;
+        GetGameFrameAndMode(&frame, &mode);
+        char msg[384];
+        va_list ap;
+        va_start(ap, fmt);
+        _vsnprintf(msg, sizeof(msg) - 1, fmt, ap);
+        va_end(ap);
+        msg[sizeof(msg) - 1] = '\0';
+        Log("SetNext[#%ld frame=%u mode=%u%s]: %s",
+            cnt, frame, mode, IsMultiplayerMode(mode) ? " DESYNC_SUSPECT" : "", msg);
+    }
+}
+
+static DWORD g_exeTextLo = 0;
+static DWORD g_exeTextHi = 0;
+
+static bool ValidateSetNext(void* self, int* outParam)
+{
+    if ((DWORD)self < 0x10000) {
+        LogSetNextSkip("NULL/low self=%p -> skip", self);
+        return false;
+    }
+    __try {
+        DWORD count = *(DWORD*)((BYTE*)self + 0x14);
+        DWORD array = *(DWORD*)((BYTE*)self + 0x10);
+
+        if (count > 0x4000) {
+            LogSetNextSkip("bogus count=%u self=%p array=0x%08X -> skip", count, self, array);
+            return false;
+        }
+        if (count == 0)
+            return true;
+
+        if ((DWORD)outParam < 0x10000 || array < 0x10000) {
+            LogSetNextSkip("bad outParam=%p or array=0x%08X -> skip", outParam, array);
+            return false;
+        }
+
+        DWORD lo = g_exeTextLo;
+        DWORD hi = g_exeTextHi;
+        if (!lo) {
+            HMODULE exe = GetModuleHandleA(NULL);
+            lo = (DWORD)exe + 0x1000;
+            hi = (DWORD)exe + 0x7C7000;
+            g_exeTextLo = lo;
+            g_exeTextHi = hi;
+        }
+        for (DWORD i = 0; i < count; i++) {
+            DWORD fn = *(DWORD*)(array + i * 16);
+            if (fn < lo || fn >= hi) {
+                LogSetNextSkip("entry[%u] fn=0x%08X outside .text, self=%p array=0x%08X count=%u -> skip",
+                    i, fn, self, array, count);
+                return false;
+            }
+        }
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        LogSetNextSkip("validation exception 0x%08X -> skip", GetExceptionCode());
+        return false;
+    }
+}
+
+static void __fastcall HookedSetNext(void* self, void* /*edx*/, int* outParam)
+{
+    if (!ValidateSetNext(self, outParam)) {
+        if ((DWORD)outParam >= 0x10000) {
+            __try { *outParam = -1; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        return;
+    }
+    g_origSetNext(self, outParam);
+}
+
+// ---------------------------------------------------------------------------
+// Fix 2: IAT hook MSVCR80!exit / _exit / abort -> forensic log + dump + Terminate
+// ---------------------------------------------------------------------------
+static void __cdecl HookedExit(int code)
+{
+    DWORD frame = 0, mode = 0;
+    GetGameFrameAndMode(&frame, &mode);
+    SIZE_T freeVa = 0, maxFree = 0;
+    QueryVirtualMemoryStats(&freeVa, &maxFree);
+    Log("exit(%d) intercepted -> TerminateProcess (frame=%u mode=%u freeVA=%uMB maxContig=%uMB setNextSkips=%ld smUaf=%ld pfEarly=%ld pfMiss=%ld desyncs=%ld luaExec=%ld)",
+        code, frame, mode, (unsigned)(freeVa >> 20), (unsigned)(maxFree >> 20),
+        g_setNextSkips, g_smUafPrevented, g_pfEarlyExits, g_pfMisses, g_desyncCount, g_luaExecCount);
+    if (code != 0 && g_cfgCrashDiag) {
+        WriteMiniDumpSafe(NULL, "crt_exit");
+    }
+    TerminateProcess(GetCurrentProcess(), (UINT)(code < 0 ? 1 : code));
+    for (;;) Sleep(INFINITE);
+}
+
+static void __cdecl HookedAbort()
+{
+    DWORD frame = 0, mode = 0;
+    GetGameFrameAndMode(&frame, &mode);
+    SIZE_T freeVa = 0, maxFree = 0;
+    QueryVirtualMemoryStats(&freeVa, &maxFree);
+    Log("abort() intercepted -> TerminateProcess (frame=%u mode=%u freeVA=%uMB maxContig=%uMB setNextSkips=%ld smUaf=%ld pfEarly=%ld pfMiss=%ld desyncs=%ld)",
+        frame, mode, (unsigned)(freeVa >> 20), (unsigned)(maxFree >> 20),
+        g_setNextSkips, g_smUafPrevented, g_pfEarlyExits, g_pfMisses, g_desyncCount);
+    if (g_cfgCrashDiag) {
+        WriteMiniDumpSafe(NULL, "crt_abort");
+    }
+    TerminateProcess(GetCurrentProcess(), 3);
+    for (;;) Sleep(INFINITE);
+}
+
+static void PatchExitIat()
+{
+    BYTE* base = (BYTE*)GetModuleHandleA(NULL);
+    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return;
+
+    IMAGE_IMPORT_DESCRIPTOR* imp = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress);
+    for (; imp->Name; imp++) {
+        const char* dll = (const char*)(base + imp->Name);
+        if (lstrcmpiA(dll, "MSVCR80.dll") != 0) continue;
+
+        IMAGE_THUNK_DATA* oft = imp->OriginalFirstThunk
+            ? (IMAGE_THUNK_DATA*)(base + imp->OriginalFirstThunk) : NULL;
+        IMAGE_THUNK_DATA* ft = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
+        for (DWORD i = 0; ft[i].u1.Function; i++) {
+            if (!oft || (oft[i].u1.Ordinal & IMAGE_ORDINAL_FLAG)) continue;
+            const char* fname = (const char*)(base + oft[i].u1.AddressOfData + 2);
+            DWORD replacement = 0;
+            if (lstrcmpA(fname, "exit") == 0 || lstrcmpA(fname, "_exit") == 0 || lstrcmpA(fname, "_amsg_exit") == 0) {
+                replacement = (DWORD)&HookedExit;
+            } else if (lstrcmpA(fname, "abort") == 0) {
+                replacement = (DWORD)&HookedAbort;
+            }
+            if (replacement) {
+                DWORD oldProt;
+                if (VirtualProtect(&ft[i].u1.Function, sizeof(DWORD),
+                                   PAGE_READWRITE, &oldProt)) {
+                    ft[i].u1.Function = replacement;
+                    VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), oldProt, &oldProt);
+                    Log("IAT patched: MSVCR80!%s -> hook (slot %p)", fname, &ft[i].u1.Function);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fix 3: StateMachine UAF guard (1.12.3444.25830 verified RVAs)
+//   - StateMachine::~StateMachine        @ RVA 0x209990 (7B)  -> ret 0x209997
+//   - StateMachine::internalSetState+59h @ RVA 0x209B79 (35B) -> ret 0x209B9C / 0x209BD6
+// ---------------------------------------------------------------------------
+struct SmFrame {
+    void* sm;
+    int   destroyed;
+    int   inUse;
+};
+
+static const int SM_MAX_FRAMES = 512;
+static const int SM_MAX_DTORS  = 64;
+static SmFrame g_smFrames[SM_MAX_FRAMES];
+static void*   g_smActiveDtors[SM_MAX_DTORS];
+static int     g_smActiveDtorCount = 0;
+static CRITICAL_SECTION g_smLock;
+
+typedef void (__thiscall *PFN_SmDtor)(void* self);
+static PFN_SmDtor g_origSmDtor = NULL;
+static DWORD g_smSetStateRet = 0;
+static DWORD g_smSetStateNullRet = 0;
+
+static int __stdcall SmPushFrame(void* sm)
+{
+    int slot = -1;
+    bool inActiveDtor = false;
+    EnterCriticalSection(&g_smLock);
+    for (int d = 0; d < g_smActiveDtorCount; d++) {
+        if (g_smActiveDtors[d] == sm) {
+            inActiveDtor = true;
+            break;
+        }
+    }
+    for (int i = 0; i < SM_MAX_FRAMES; i++) {
+        if (!g_smFrames[i].inUse) {
+            g_smFrames[i].sm = sm;
+            g_smFrames[i].destroyed = inActiveDtor ? 1 : 0;
+            g_smFrames[i].inUse = 1;
+            slot = i;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_smLock);
+    if (slot < 0) {
+        LONG ex = InterlockedIncrement(&g_smFrameExhausted);
+        if (ex == 1 || (ex % 100) == 0) {
+            Log("WARNING: StateMachine frame table exhausted (cap=%d, count=%ld)!", SM_MAX_FRAMES, ex);
+        }
+    }
+    return slot;
+}
+
+static void SmOnDestroyEnter(void* sm)
+{
+    if (!sm) return;
+    EnterCriticalSection(&g_smLock);
+    for (int i = 0; i < SM_MAX_FRAMES; i++) {
+        if (g_smFrames[i].inUse && g_smFrames[i].sm == sm) {
+            g_smFrames[i].destroyed = 1;
+        }
+    }
+    if (g_smActiveDtorCount < SM_MAX_DTORS) {
+        g_smActiveDtors[g_smActiveDtorCount++] = sm;
+    }
+    LeaveCriticalSection(&g_smLock);
+}
+
+static void SmOnDestroyLeave(void* sm)
+{
+    if (!sm) return;
+    EnterCriticalSection(&g_smLock);
+    for (int d = g_smActiveDtorCount - 1; d >= 0; d--) {
+        if (g_smActiveDtors[d] == sm) {
+            g_smActiveDtors[d] = g_smActiveDtors[--g_smActiveDtorCount];
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_smLock);
+}
+
+static void __fastcall HookedSmDtor(void* self, void* /*edx*/)
+{
+    SmOnDestroyEnter(self);
+    __try {
+        g_origSmDtor(self);
+    } __finally {
+        SmOnDestroyLeave(self);
+    }
+}
+
+static int __stdcall SmIsDestroyed(int slot)
+{
+    if (slot < 0 || slot >= SM_MAX_FRAMES) return 0;
+    int d = 0;
+    EnterCriticalSection(&g_smLock);
+    if (g_smFrames[slot].inUse) d = g_smFrames[slot].destroyed;
+    LeaveCriticalSection(&g_smLock);
+    return d;
+}
+
+static int __stdcall SmPopFrame(int slot)
+{
+    if (slot < 0 || slot >= SM_MAX_FRAMES) return 0;
+    int d = 0;
+    EnterCriticalSection(&g_smLock);
+    if (g_smFrames[slot].inUse) {
+        d = g_smFrames[slot].destroyed;
+        g_smFrames[slot].inUse = 0;
+        g_smFrames[slot].sm = NULL;
+        g_smFrames[slot].destroyed = 0;
+    }
+    LeaveCriticalSection(&g_smLock);
+    return d;
+}
+
+static void __stdcall SmLogPrevented(void* sm, int phase)
+{
+    LONG cnt = InterlockedIncrement(&g_smUafPrevented);
+    if (cnt <= 20 || (cnt % 100) == 0) {
+        DWORD frame = 0, mode = 0;
+        GetGameFrameAndMode(&frame, &mode);
+        Log("PREVENTED StateMachine UAF! sm=%p phase=%s count=%ld frame=%u mode=%u%s",
+            sm, phase == 1 ? "onExit" : "onEnter", cnt, frame, mode,
+            IsMultiplayerMode(mode) ? " [DESYNC_SUSPECT]" : "");
+    }
+}
+
+// Naked detour 2: StateMachine::internalSetState+0x59 @ 0x00609B79 (35B)
+// Register state on entry: esi = StateMachine* this, edi = State* newState
+static void __declspec(naked) SmDetourSetState()
+{
+    __asm {
+        push esi
+        call SmPushFrame
+        push eax                        ; [esp] = slot
+
+        mov ecx, dword ptr [esi + 4]    ; oldState = this->m_currentState
+        test ecx, ecx
+        je L_after_exit
+        mov eax, dword ptr [ecx]
+        mov edx, dword ptr [eax + 0x1c] ; oldState->onExit(0)
+        push 0
+        call edx
+
+        mov eax, dword ptr [esp]
+        push eax
+        call SmIsDestroyed
+        test eax, eax
+        je L_after_exit
+
+        call SmPopFrame                 ; consumes slot from [esp]
+        push 1
+        push esi
+        call SmLogPrevented
+        xor ecx, ecx
+        jmp dword ptr [g_smSetStateRet]
+
+    L_after_exit:
+        test edi, edi
+        mov dword ptr [esi + 4], edi
+        jne L_enter
+        call SmPopFrame                 ; consumes slot from [esp]
+        jmp dword ptr [g_smSetStateNullRet]
+
+    L_enter:
+        mov eax, dword ptr [edi]
+        mov edx, dword ptr [eax + 0x10] ; newState->onEnter()
+        mov ecx, edi
+        call edx
+
+        xchg dword ptr [esp], eax       ; [esp] = onEnter retval, eax = slot
+        push eax
+        call SmPopFrame
+        test eax, eax
+        jne L_enter_uaf
+
+        pop eax
+        mov ecx, dword ptr [esi + 4]
+        jmp dword ptr [g_smSetStateRet]
+
+    L_enter_uaf:
+        pop eax
+        push 2
+        push esi
+        call SmLogPrevented
+        xor ecx, ecx
+        jmp dword ptr [g_smSetStateRet]
+    }
+}
+
+static void InstallStateMachineFix(BYTE* exe)
+{
+    const DWORD dtorRva = 0x209990;
+    const DWORD ssRva   = 0x209B79;
+    static const BYTE expDtor[7] = { 0x53, 0x55, 0x8B, 0xD9, 0x8B, 0x4B, 0x04 };
+    static const BYTE expSS[14]  = {
+        0x8B, 0x4E, 0x04, 0x85, 0xC9, 0x74, 0x09,
+        0x8B, 0x01, 0x8B, 0x50, 0x1C, 0x6A, 0x00
+    };
+
+    if (!RangeReadable((DWORD)(exe + dtorRva), 16) ||
+        memcmp(exe + dtorRva, expDtor, sizeof(expDtor)) != 0) {
+        Log("Fix3 SKIP: StateMachine::~StateMachine bytes mismatch at %p", exe + dtorRva);
+        return;
+    }
+    if (!RangeReadable((DWORD)(exe + ssRva), 40) ||
+        memcmp(exe + ssRva, expSS, sizeof(expSS)) != 0) {
+        Log("Fix3 SKIP: StateMachine::internalSetState+0x59 bytes mismatch at %p", exe + ssRva);
+        return;
+    }
+
+    g_smSetStateRet     = (DWORD)(exe + ssRva + 0x23);
+    g_smSetStateNullRet = (DWORD)(exe + ssRva + 0x5D);
+
+    if (InstallInlineHook(exe + dtorRva, (void*)&HookedSmDtor, 7, (void**)&g_origSmDtor) &&
+        InstallRawJmp(exe + ssRva, (void*)&SmDetourSetState, 0x23)) {
+        Log("Fix3 installed: StateMachine UAF guard @ %p (dtor tramp %p) & %p (setState+59h)",
+            exe + dtorRva, g_origSmDtor, exe + ssRva);
+    } else {
+        Log("Fix3 install FAILED");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 5: Engine-native PresentWrap (RVA 0x5C6480, 5B) FPS/FrameTime logger
+//   0x009C6480: 8B 41 0C (mov eax,[ecx+0xC]) 8B 08 (mov ecx,[eax]) ... ret 4
+// ---------------------------------------------------------------------------
+typedef BYTE (__thiscall *PFN_PresentWrap)(void* self, int arg);
+static PFN_PresentWrap g_origPresentWrap = NULL;
+
+static LARGE_INTEGER g_qpcFreq = {0};
+static LARGE_INTEGER g_lastQpc = {0};
+static LARGE_INTEGER g_winStartQpc = {0};
+static LARGE_INTEGER g_firstQpc = {0};
+static double g_ftBuf[2048];
+static int g_ftCount = 0;
+static bool g_csvHeaderDone = false;
+
+static int CmpDouble(const void* a, const void* b)
+{
+    double da = *(const double*)a, db = *(const double*)b;
+    return (da > db) - (da < db);
+}
+
+static void FlushPerfWindow(LARGE_INTEGER now)
+{
+    if (g_ftCount < 2) {
+        g_ftCount = 0;
+        g_winStartQpc = now;
+        return;
+    }
+    double sum = 0.0;
+    for (int i = 0; i < g_ftCount; i++) sum += g_ftBuf[i];
+    double avgMs = sum / g_ftCount;
+    double avgFps = avgMs > 0.0 ? 1000.0 / avgMs : 0.0;
+
+    qsort(g_ftBuf, (size_t)g_ftCount, sizeof(double), CmpDouble);
+    double p50 = g_ftBuf[g_ftCount / 2];
+    double p95 = g_ftBuf[(int)((g_ftCount - 1) * 0.95)];
+    double p99 = g_ftBuf[(int)((g_ftCount - 1) * 0.99)];
+    double maxMs = g_ftBuf[g_ftCount - 1];
+    double low1Fps = p99 > 0.0 ? 1000.0 / p99 : 0.0;
+    double elapsedS = (double)(now.QuadPart - g_firstQpc.QuadPart) / (double)g_qpcFreq.QuadPart;
+
+    char path[MAX_PATH];
+    FmtBuf(path, sizeof(path), "%sRA3Fix_perf.csv", g_dllDir);
+    HANDLE f = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD w;
+        if (!g_csvHeaderDone) {
+            LARGE_INTEGER sz = {0};
+            GetFileSizeEx(f, &sz);
+            if (sz.QuadPart == 0) {
+                const char* hdr = "time,elapsed_s,frames,avg_fps,low1_fps,avg_ms,p50_ms,p95_ms,p99_ms,max_ms,setnext_skips,sm_uaf_skips,pf_early_exits,pf_misses,desyncs\r\n";
+                WriteFile(f, hdr, (DWORD)lstrlenA(hdr), &w, NULL);
+            }
+            g_csvHeaderDone = true;
+        }
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        char row[320];
+        int len = _snprintf(row, sizeof(row),
+            "%02u:%02u:%02u,%.1f,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%ld,%ld,%ld,%ld,%ld\r\n",
+            st.wHour, st.wMinute, st.wSecond, elapsedS, g_ftCount,
+            avgFps, low1Fps, avgMs, p50, p95, p99, maxMs,
+            g_setNextSkips, g_smUafPrevented, g_pfEarlyExits, g_pfMisses, g_desyncCount);
+        if (len > 0) WriteFile(f, row, (DWORD)len, &w, NULL);
+        CloseHandle(f);
+    }
+    static int s_pfLogTick = 0;
+    if (g_cfgPfOverlapOpt && (++s_pfLogTick % 6) == 0) {
+        LONG hits = g_pfMemoHits;
+        LONG misses = g_pfMemoMisses;
+        LONG tot = hits + misses;
+        if (tot > 0) {
+            Log("PfOverlapOpt: hits=%ld misses=%ld hitRate=%.1f%% gen=%u",
+                hits, misses, 100.0 * (double)hits / (double)tot, (unsigned)g_pfCellGen);
+        }
+    }
+    g_ftCount = 0;
+    g_winStartQpc = now;
+}
+
+static void PollLuaBenchFromPresent();
+static void PollAptCliFromPresent();
+
+static BYTE __fastcall HookedPresentWrap(void* self, void* /*edx*/, int arg)
+{
+    g_mainThreadId = GetCurrentThreadId();
+    g_lastPresentTick = GetTickCount();
+    InterlockedIncrement(&g_presentSeq);
+    if (g_cfgPfOverlapOpt) {
+        InterlockedExchangeAdd((volatile LONG*)&g_pfCellGen, 2);
+    }
+
+    if (g_cfgCrashDiag && !g_mainStackGuarDone &&
+        InterlockedCompareExchange(&g_mainStackGuarDone, 1, 0) == 0) {
+        ULONG guar = 65536;
+        SetThreadStackGuarantee(&guar);
+    }
+
+    if (g_cfgPerfLog) {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        if (g_lastQpc.QuadPart == 0) {
+            g_lastQpc = now;
+            g_winStartQpc = now;
+            g_firstQpc = now;
+        } else {
+            double dtMs = (double)(now.QuadPart - g_lastQpc.QuadPart) * 1000.0 / (double)g_qpcFreq.QuadPart;
+            g_lastQpc = now;
+            if (dtMs > 0.1 && dtMs < 10000.0 && g_ftCount < 2048) {
+                g_ftBuf[g_ftCount++] = dtMs;
+            }
+            double winS = (double)(now.QuadPart - g_winStartQpc.QuadPart) / (double)g_qpcFreq.QuadPart;
+            if (winS >= 5.0) {
+                FlushPerfWindow(now);
+            }
+        }
+    }
+    if (g_cfgLuaBench) {
+        PollLuaBenchFromPresent();
+    }
+    if (g_cfgAptCli) {
+        PollAptCliFromPresent();
+    }
+    return g_origPresentWrap(self, arg);
+}
+
+static void InstallPresentTelemetry(BYTE* exe)
+{
+    const DWORD presentRva = 0x5C6480;
+    static const BYTE expPresent[5] = { 0x8B, 0x41, 0x0C, 0x8B, 0x08 };
+    if (!RangeReadable((DWORD)(exe + presentRva), 16) ||
+        memcmp(exe + presentRva, expPresent, sizeof(expPresent)) != 0) {
+        Log("Feature5 SKIP: PresentWrap bytes mismatch at %p", exe + presentRva);
+        return;
+    }
+    QueryPerformanceFrequency(&g_qpcFreq);
+    if (InstallInlineHook(exe + presentRva, (void*)&HookedPresentWrap,
+                          5, (void**)&g_origPresentWrap)) {
+        Log("Feature5 installed: PresentWrap telemetry @ %p (tramp %p)",
+            exe + presentRva, g_origPresentWrap);
+    } else {
+        Log("Feature5 install FAILED @ %p", exe + presentRva);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 6: Lua 4.0.1 VM capture & file-triggered stress-test runner
+//   - ScriptEngine singleton ptr: VA 0x00CDD17C -> main objects VM at [S + 0x24]
+//   - lua_setglobal: VA 0x0040ACA0 (5B: 8B 44 24 08 56)
+//   - lua_gettop:    VA 0x0040A3D0 (6B: 8B 4C 24 04 8B 01)
+//   - lua_dostring:  VA 0x004040E0 (int __cdecl(void* L, const char* code))
+// ---------------------------------------------------------------------------
+typedef void (__cdecl *PFN_LuaSetGlobal)(void* L, const char* name);
+typedef int  (__cdecl *PFN_LuaGetTop)(void* L);
+typedef int  (__cdecl *PFN_LuaDoString)(void* L, const char* code);
+
+static PFN_LuaSetGlobal g_origLuaSetGlobal = NULL;
+static PFN_LuaGetTop    g_origLuaGetTop    = NULL;
+static void*            g_capturedMainL    = NULL;
+static DWORD            g_lastLuaPollTick  = 0;
+static volatile LONG    g_inLuaCallback    = 0;
+
+static void* GetMainObjectsLuaState()
+{
+    __try {
+        DWORD s = *(DWORD*)0x00CDD17C;
+        if (!s || !RangeReadable(s + 0x24, 4)) return NULL;
+        return *(void**)(s + 0x24);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return NULL;
+    }
+}
+
+static bool ReadTextFileLimited(const char* path, char* buf, DWORD maxLen, DWORD* outLen)
+{
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD got = 0;
+    BOOL ok = ReadFile(f, buf, maxLen - 1, &got, NULL);
+    CloseHandle(f);
+    if (!ok || got == 0) return false;
+    buf[got] = '\0';
+    // Strip UTF-8 BOM if present
+    if (got >= 3 && (BYTE)buf[0] == 0xEF && (BYTE)buf[1] == 0xBB && (BYTE)buf[2] == 0xBF) {
+        memmove(buf, buf + 3, got - 2);
+        got -= 3;
+    }
+    if (outLen) *outLen = got;
+    return true;
+}
+
+static void RunLuaScriptOnMainThread(void* L, const char* tag, const char* code)
+{
+    LARGE_INTEGER t0, t1, freq;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+
+    int rc = -999;
+    __try {
+        PFN_LuaDoString fnDoString = (PFN_LuaDoString)0x004040E0;
+        rc = fnDoString(L, code);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        rc = (int)GetExceptionCode();
+    }
+
+    QueryPerformanceCounter(&t1);
+    LONG seq = InterlockedIncrement(&g_luaExecCount);
+    DWORD elapsedUs = (DWORD)((t1.QuadPart - t0.QuadPart) * 1000000LL / freq.QuadPart);
+    Log("LuaBench[%ld] %s L=%p rc=%d time=%u.%03ums",
+        seq, tag, L, rc, elapsedUs / 1000, elapsedUs % 1000);
+}
+
+static void __cdecl HookedLuaSetGlobal(void* L, const char* name)
+{
+    g_origLuaSetGlobal(L, name);
+    if (L && name && name[0] == 'E' && lstrcmpA(name, "ExecuteAction") == 0) {
+        void* mainL = GetMainObjectsLuaState();
+        if (mainL && L == mainL && L != g_capturedMainL) {
+            g_capturedMainL = L;
+            Log("LuaBench: captured main objects VM L=%p (ExecuteAction registered)", L);
+        }
+    }
+}
+
+static void PollLuaBenchForState(void* L)
+{
+    if (!L)
+        return;
+
+    DWORD now = GetTickCount();
+    if ((DWORD)(now - g_lastLuaPollTick) < (DWORD)g_cfgLuaBenchIntervalMs)
+        return;
+
+    if (InterlockedCompareExchange(&g_inLuaCallback, 1, 0) != 0)
+        return;
+
+    DWORD mode = GetCurrentGameMode();
+    if (IsMultiplayerMode(mode)) {
+        g_lastLuaPollTick = now;
+        if (InterlockedCompareExchange(&g_luaMpBlockLogged, 1, 0) == 0) {
+            Log("LuaBench: BLOCKED in multiplayer session (gameMode=%u) for lockstep safety", mode);
+        }
+        InterlockedExchange(&g_inLuaCallback, 0);
+        return;
+    }
+
+    if ((DWORD)(now - g_lastLuaPollTick) >= (DWORD)g_cfgLuaBenchIntervalMs) {
+        void* mainL = GetMainObjectsLuaState();
+        if (!mainL) {
+            g_lastLuaPollTick = now;
+        } else if (L != mainL) {
+            g_lastLuaPollTick = now;
+        } else {
+            if (mainL != g_capturedMainL) {
+                g_capturedMainL = mainL;
+                Log("LuaBench: main objects VM ready L=%p", mainL);
+            }
+            g_lastLuaPollTick = now;
+            static char s_codeBuf[65536];
+            char cmdPath[MAX_PATH], donePath[MAX_PATH];
+            FmtBuf(cmdPath,  sizeof(cmdPath),  "%sRA3Bench_cmd.lua",      g_dllDir);
+            FmtBuf(donePath, sizeof(donePath), "%sRA3Bench_cmd.lua.done", g_dllDir);
+
+            if (GetFileAttributesA(cmdPath) != INVALID_FILE_ATTRIBUTES) {
+                DWORD len = 0;
+                if (ReadTextFileLimited(cmdPath, s_codeBuf, sizeof(s_codeBuf), &len)) {
+                    MoveFileExA(cmdPath, donePath, MOVEFILE_REPLACE_EXISTING);
+                    RunLuaScriptOnMainThread(L, "cmd", s_codeBuf);
+                }
+            } else if (g_cfgLuaBenchLoop) {
+                char loopPath[MAX_PATH];
+                FmtBuf(loopPath, sizeof(loopPath), "%sRA3Bench_loop.lua", g_dllDir);
+                DWORD len = 0;
+                if (GetFileAttributesA(loopPath) != INVALID_FILE_ATTRIBUTES &&
+                    ReadTextFileLimited(loopPath, s_codeBuf, sizeof(s_codeBuf), &len)) {
+                    RunLuaScriptOnMainThread(L, "loop", s_codeBuf);
+                }
+            }
+        }
+    }
+
+    InterlockedExchange(&g_inLuaCallback, 0);
+}
+
+static void PollLuaBenchFromPresent()
+{
+    void* mainL = GetMainObjectsLuaState();
+    if (mainL) PollLuaBenchForState(mainL);
+}
+
+static int __cdecl HookedLuaGetTop(void* L)
+{
+    int top = g_origLuaGetTop(L);
+    PollLuaBenchForState(L);
+    return top;
+}
+
+static void InstallLuaBenchHooks(BYTE* exe)
+{
+    const DWORD setGlobalRva = 0x00ACA0;
+    const DWORD getTopRva    = 0x00A3D0;
+    static const BYTE expSetGlobal[5] = { 0x8B, 0x44, 0x24, 0x08, 0x56 };
+    static const BYTE expGetTop[6]    = { 0x8B, 0x4C, 0x24, 0x04, 0x8B, 0x01 };
+
+    if (!RangeReadable((DWORD)(exe + setGlobalRva), 16) ||
+        memcmp(exe + setGlobalRva, expSetGlobal, sizeof(expSetGlobal)) != 0) {
+        Log("Feature6 SKIP: lua_setglobal bytes mismatch at %p", exe + setGlobalRva);
+        return;
+    }
+    if (!RangeReadable((DWORD)(exe + getTopRva), 16) ||
+        memcmp(exe + getTopRva, expGetTop, sizeof(expGetTop)) != 0) {
+        Log("Feature6 SKIP: lua_gettop bytes mismatch at %p", exe + getTopRva);
+        return;
+    }
+
+    bool ok1 = InstallInlineHook(exe + setGlobalRva, (void*)&HookedLuaSetGlobal,
+                                 5, (void**)&g_origLuaSetGlobal);
+    bool ok2 = InstallInlineHook(exe + getTopRva, (void*)&HookedLuaGetTop,
+                                 6, (void**)&g_origLuaGetTop);
+    if (ok1 && ok2) {
+        Log("Feature6 installed: LuaBench hooks @ %p (setglobal) & %p (gettop), interval=%dms loop=%d",
+            exe + setGlobalRva, exe + getTopRva, g_cfgLuaBenchIntervalMs, g_cfgLuaBenchLoop);
+    } else {
+        Log("Feature6 partial/FAILED: setglobal=%d gettop=%d", ok1 ? 1 : 0, ok2 ? 1 : 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 7: APT Command Logger (R1 0x518D20, R2 0x518DE0, R3 0x519040)
+//            & Main-Thread CLI Injector (hard-blocked in active MP matches)
+//   - AptDispatch (__cdecl): VA 0x008E6340 (hooked by EnhancerCorona.dll!)
+//   - R1 AptRouter::Dispatch (__thiscall): VA 0x00918D20 (7B: 8B 44 24 04 83 EC 10)
+//   - R2 AptRouter2 (__thiscall):          VA 0x00918DE0 (5B: 83 EC 10 56 57)
+//   - R3 AptRouter3 (__thiscall, 1 arg):   VA 0x00919040 (5B: 83 EC 14 56 57)
+// ---------------------------------------------------------------------------
+typedef void  (__fastcall *PFN_AptRouterDispatch)(void* self, void* edx, const char* cmd, const char* arg);
+typedef void* (__fastcall *PFN_AptRouterQuery)(void* self, void* edx, const char* key);
+typedef void  (__cdecl *PFN_AptDispatch)(const char* cmd, const char* arg);
+
+static PFN_AptRouterDispatch g_origAptDispatch  = NULL;
+static PFN_AptRouterDispatch g_origAptRouter2   = NULL;
+static PFN_AptRouterQuery    g_origAptRouter3   = NULL;
+static volatile LONG g_inAptCli = 0;
+
+static void SafeCopyPrintable(const char* src, char* dst, int maxLen)
+{
+    dst[0] = '\0';
+    if (!src) { lstrcpynA(dst, "<NULL>", maxLen); return; }
+    __try {
+        int i = 0;
+        for (; i < maxLen - 1; i++) {
+            unsigned char c = (unsigned char)src[i];
+            if (c == 0) break;
+            if (c < 0x20 || c >= 0x7F) {
+                FmtBuf(dst, (size_t)maxLen, "<ptr:%p>", src);
+                return;
+            }
+            dst[i] = (char)c;
+        }
+        dst[i] = '\0';
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        FmtBuf(dst, (size_t)maxLen, "<bad:%p>", src);
+    }
+}
+
+static void __fastcall HookedAptRouterDispatch(void* self, void* edx, const char* cmd, const char* arg)
+{
+    if (g_cfgAptLog >= 1) {
+        char cBuf[160], aBuf[160];
+        SafeCopyPrintable(cmd, cBuf, sizeof(cBuf));
+        SafeCopyPrintable(arg, aBuf, sizeof(aBuf));
+        Log("AptCmd[R1] cmd='%s' arg='%s'", cBuf, aBuf);
+    }
+    g_origAptDispatch(self, edx, cmd, arg);
+}
+
+static void __fastcall HookedAptRouter2(void* self, void* edx, const char* cmd, const char* arg)
+{
+    if (g_cfgAptLog >= 1) {
+        char cBuf[160], aBuf[160];
+        SafeCopyPrintable(cmd, cBuf, sizeof(cBuf));
+        SafeCopyPrintable(arg, aBuf, sizeof(aBuf));
+        Log("AptCmd[R2] cmd='%s' arg='%s'", cBuf, aBuf);
+    }
+    g_origAptRouter2(self, edx, cmd, arg);
+}
+
+static void* __fastcall HookedAptRouter3(void* self, void* edx, const char* key)
+{
+    if (g_cfgAptLog >= 2) {
+        char kBuf[160];
+        SafeCopyPrintable(key, kBuf, sizeof(kBuf));
+        Log("AptCmd[R3] key='%s'", kBuf);
+    }
+    return g_origAptRouter3(self, edx, key);
+}
+
+static void InstallAptLogHook(BYTE* exe)
+{
+    const DWORD aptR1Rva = 0x518D20;
+    const DWORD aptR2Rva = 0x518DE0;
+    const DWORD aptR3Rva = 0x519040;
+    static const BYTE expR1[7] = { 0x8B, 0x44, 0x24, 0x04, 0x83, 0xEC, 0x10 };
+    static const BYTE expR2[5] = { 0x83, 0xEC, 0x10, 0x56, 0x57 };
+    static const BYTE expR3[5] = { 0x83, 0xEC, 0x14, 0x56, 0x57 };
+
+    if (!RangeReadable((DWORD)(exe + aptR1Rva), 16) ||
+        memcmp(exe + aptR1Rva, expR1, sizeof(expR1)) != 0) {
+        Log("Feature7 SKIP: AptRouter R1 bytes mismatch at %p", exe + aptR1Rva);
+    } else if (InstallInlineHook(exe + aptR1Rva, (void*)&HookedAptRouterDispatch,
+                                 7, (void**)&g_origAptDispatch)) {
+        Log("Feature7 installed: AptRouter R1 logger @ %p (tramp %p)",
+            exe + aptR1Rva, g_origAptDispatch);
+    } else {
+        Log("Feature7 R1 install FAILED @ %p", exe + aptR1Rva);
+    }
+
+    if (!RangeReadable((DWORD)(exe + aptR2Rva), 16) ||
+        memcmp(exe + aptR2Rva, expR2, sizeof(expR2)) != 0) {
+        Log("Feature7 SKIP: AptRouter R2 bytes mismatch at %p", exe + aptR2Rva);
+    } else if (InstallInlineHook(exe + aptR2Rva, (void*)&HookedAptRouter2,
+                                 5, (void**)&g_origAptRouter2)) {
+        Log("Feature7 installed: AptRouter R2 logger @ %p (tramp %p)",
+            exe + aptR2Rva, g_origAptRouter2);
+    } else {
+        Log("Feature7 R2 install FAILED @ %p", exe + aptR2Rva);
+    }
+
+    if (g_cfgAptLog >= 2) {
+        if (!RangeReadable((DWORD)(exe + aptR3Rva), 16) ||
+            memcmp(exe + aptR3Rva, expR3, sizeof(expR3)) != 0) {
+            Log("Feature7 SKIP: AptRouter R3 bytes mismatch at %p", exe + aptR3Rva);
+        } else if (InstallInlineHook(exe + aptR3Rva, (void*)&HookedAptRouter3,
+                                     5, (void**)&g_origAptRouter3)) {
+            Log("Feature7 installed: AptRouter R3 query logger @ %p (tramp %p)",
+                exe + aptR3Rva, g_origAptRouter3);
+        } else {
+            Log("Feature7 R3 install FAILED @ %p", exe + aptR3Rva);
+        }
+    }
+}
+
+static char g_aptQueueBuf[16384] = {0};
+static char* g_aptQueuePos = NULL;
+static DWORD g_aptNextTick = 0;
+static DWORD g_lastAptPollTick = 0;
+
+static void PollAptCliFromPresent()
+{
+    if (InterlockedCompareExchange(&g_inAptCli, 1, 0) != 0) return;
+
+    DWORD frame = 0, mode = 0;
+    GetGameFrameAndMode(&frame, &mode);
+    if (IsMultiplayerMode(mode) && frame > 0) {
+        if (InterlockedCompareExchange(&g_aptMpBlockLogged, 1, 0) == 0) {
+            Log("AptCli: BLOCKED during active multiplayer match (gameMode=%u frame=%u)", mode, frame);
+        }
+        g_aptQueuePos = NULL;
+        InterlockedExchange(&g_inAptCli, 0);
+        return;
+    }
+
+    DWORD now = GetTickCount();
+
+    if (!g_aptQueuePos) {
+        if ((DWORD)(now - g_lastAptPollTick) >= 250) {
+            g_lastAptPollTick = now;
+            char cmdPath[MAX_PATH], donePath[MAX_PATH];
+            FmtBuf(cmdPath,  sizeof(cmdPath),  "%sRA3Apt_cmd.txt",      g_dllDir);
+            FmtBuf(donePath, sizeof(donePath), "%sRA3Apt_cmd.txt.done", g_dllDir);
+            DWORD len = 0;
+            if (GetFileAttributesA(cmdPath) != INVALID_FILE_ATTRIBUTES &&
+                ReadTextFileLimited(cmdPath, g_aptQueueBuf, sizeof(g_aptQueueBuf), &len)) {
+                MoveFileExA(cmdPath, donePath, MOVEFILE_REPLACE_EXISTING);
+                g_aptQueuePos = g_aptQueueBuf;
+                g_aptNextTick = now;
+                Log("AptCli: loaded %u bytes from RA3Apt_cmd.txt", len);
+            }
+        }
+    }
+
+    if (g_aptQueuePos && (int)(now - g_aptNextTick) >= 0) {
+        while (*g_aptQueuePos == '\r' || *g_aptQueuePos == '\n' || *g_aptQueuePos == ' ' || *g_aptQueuePos == '\t')
+            g_aptQueuePos++;
+        if (*g_aptQueuePos == '\0') {
+            g_aptQueuePos = NULL;
+        } else {
+            char* line = g_aptQueuePos;
+            char* eol = line;
+            while (*eol && *eol != '\r' && *eol != '\n') eol++;
+            if (*eol) { *eol = '\0'; g_aptQueuePos = eol + 1; }
+            else      { g_aptQueuePos = eol; }
+
+            if (line[0] == '#' || line[0] == ';') {
+                // skip comment
+            } else if (strncmp(line, "SLEEP ", 6) == 0) {
+                int ms = atoi(line + 6);
+                if (ms < 0) ms = 0;
+                if (ms > 10000) ms = 10000;
+                g_aptNextTick = now + (DWORD)ms;
+                Log("AptCli: SLEEP %dms", ms);
+            } else {
+                const char* cmd = line;
+                const char* arg = "";
+                char* sep = strchr(line, '|');
+                if (sep) { *sep = '\0'; arg = sep + 1; }
+                DWORD aptObj = 0;
+                __try { aptObj = *(DWORD*)0x00CEBD54; } __except (EXCEPTION_EXECUTE_HANDLER) { aptObj = 0; }
+                if (aptObj) {
+                    __try {
+                        PFN_AptDispatch fn = (PFN_AptDispatch)0x008E6340;
+                        fn(cmd, arg);
+                        Log("AptCli: exec cmd='%s' arg='%s'", cmd, arg);
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        Log("AptCli: EXCEPTION 0x%08X on cmd='%s'", GetExceptionCode(), cmd);
+                    }
+                } else {
+                    Log("AptCli: SKIP (TheAptUI NULL) cmd='%s'", cmd);
+                }
+                g_aptNextTick = now + 80;
+            }
+        }
+    }
+
+    InterlockedExchange(&g_inAptCli, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Feature 8: PathfindOpt (RVA 0x28ED00, 17B) -- lockstep-safe early-exit
+//   Verified in sub_68E960: when [eax+8] == ecx, [edx+8]=1 is the ONLY
+//   non-stack write in 0x68EB70..0x68EE3F, so jumping directly to epilogue
+//   0x68EE3F is 100% semantically identical and lockstep-safe.
+// ---------------------------------------------------------------------------
+static DWORD g_pfContAddr = 0;
+static DWORD g_pfEarlyRetAddr = 0;
+
+static void __declspec(naked) PfEarlyExitDetour()
+{
+    __asm {
+    L_pf_loop:
+        cmp dword ptr [eax + 8], ecx
+        je  L_pf_match
+        mov eax, dword ptr [eax]
+        test eax, eax
+        je  L_pf_miss
+        cmp dword ptr [eax + 8], ecx
+        je  L_pf_match
+        mov eax, dword ptr [eax]
+        test eax, eax
+        je  L_pf_miss
+        cmp dword ptr [eax + 8], ecx
+        je  L_pf_match
+        mov eax, dword ptr [eax]
+        test eax, eax
+        je  L_pf_miss
+        cmp dword ptr [eax + 8], ecx
+        je  L_pf_match
+        mov eax, dword ptr [eax]
+        test eax, eax
+        jne L_pf_loop
+    L_pf_miss:
+        inc dword ptr [g_pfMisses]
+        jmp dword ptr [g_pfContAddr]
+    L_pf_match:
+        mov byte ptr [edx + 8], 1
+        inc dword ptr [g_pfEarlyExits]
+        jmp dword ptr [g_pfEarlyRetAddr]
+    }
+}
+
+static void InstallPathfindOpt(BYTE* exe)
+{
+    const DWORD pfRva = 0x28ED00;
+    static const BYTE expPf[17] = {
+        0x39, 0x48, 0x08, 0x74, 0x08, 0x8B, 0x00, 0x85, 0xC0,
+        0x75, 0xF5, 0xEB, 0x04, 0xC6, 0x42, 0x08, 0x01
+    };
+    if (!RangeReadable((DWORD)(exe + pfRva), 24) ||
+        memcmp(exe + pfRva, expPf, sizeof(expPf)) != 0) {
+        Log("Feature8 SKIP: PathfindOpt bytes mismatch at %p", exe + pfRva);
+        return;
+    }
+    g_pfContAddr     = (DWORD)(exe + 0x28ED11);
+    g_pfEarlyRetAddr = (DWORD)(exe + 0x28EE3F);
+    if (InstallRawJmp(exe + pfRva, (void*)&PfEarlyExitDetour, 17)) {
+        Log("Feature8 installed: PathfindOpt 4x-unrolled early-exit @ %p (cont=%p, ret=%p)",
+            exe + pfRva, (void*)g_pfContAddr, (void*)g_pfEarlyRetAddr);
+    } else {
+        Log("Feature8 install FAILED @ %p", exe + pfRva);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 11: HashLookupOpt (RVA 0x104E10, 100% bit-exact)
+//   Replaces 32-bit `div edi` (~30 cycles) in HashMap::find @ 0x00504E10 with
+//   cached Granlund-Montgomery reciprocal multiply (__emulu, ~5 cycles).
+// ---------------------------------------------------------------------------
+struct HashIter32 {
+    void*  node;
+    void** bucket;
+};
+
+struct FastDivSlot {
+    volatile LONG state; // 0 = empty, 1 = init, 2 = ready
+    DWORD d;
+    DWORD m;
+    BYTE  s;
+    BYTE  add;
+    BYTE  isPow2;
+    BYTE  pad;
+};
+
+static const int FAST_DIV_CACHE_SZ = 64;
+static FastDivSlot g_fastDivCache[FAST_DIV_CACHE_SZ];
+
+static void ComputeMagicU32(DWORD d, DWORD* outM, BYTE* outS, BYTE* outAdd, BYTE* outPow2)
+{
+    if ((d & (d - 1)) == 0) {
+        *outM = 0; *outS = 0; *outAdd = 0; *outPow2 = 1;
+        return;
+    }
+    const unsigned __int64 two31 = 1ULL << 31;
+    const unsigned __int64 two32 = 1ULL << 32;
+    unsigned __int64 ud = (unsigned __int64)d;
+    unsigned __int64 nc = (two32 - 1ULL) - (two32 % ud);
+    int p = 31;
+    unsigned __int64 q1 = two31 / nc;
+    unsigned __int64 r1 = two31 - q1 * nc;
+    unsigned __int64 q2 = (two31 - 1ULL) / ud;
+    unsigned __int64 r2 = (two31 - 1ULL) - q2 * ud;
+    unsigned __int64 delta = 0;
+    do {
+        p++;
+        if (r1 >= nc - r1) {
+            q1 = 2ULL * q1 + 1ULL;
+            r1 = 2ULL * r1 - nc;
+        } else {
+            q1 = 2ULL * q1;
+            r1 = 2ULL * r1;
+        }
+        if (r2 + 1ULL >= ud - r2) {
+            q2 = 2ULL * q2 + 1ULL;
+            r2 = 2ULL * r2 + 1ULL - ud;
+        } else {
+            q2 = 2ULL * q2;
+            r2 = 2ULL * r2 + 1ULL;
+        }
+        delta = ud - 1ULL - r2;
+    } while (p < 64 && (q1 < delta || (q1 == delta && r1 == 0ULL)));
+
+    unsigned __int64 m64 = q2 + 1ULL;
+    BYTE add = (m64 >= two32) ? 1 : 0;
+    *outM = (DWORD)(m64 & 0xFFFFFFFFULL);
+    *outAdd = add;
+    *outS = (BYTE)(p - 32 - add);
+    *outPow2 = 0;
+}
+
+static __forceinline DWORD FastModU32(DWORD key, DWORD d)
+{
+    if (d == 0) return key % d;
+    if ((d & (d - 1)) == 0) return key & (d - 1);
+    // Direct-mapped 64-entry cache: O(1) lookup, zero loop, zero atomic storm on collision
+    FastDivSlot* slot = &g_fastDivCache[(d * 2654435761u) >> 26];
+    LONG st = slot->state;
+    if (st == 2 && slot->d == d) {
+        DWORD t = (DWORD)(__emulu(key, slot->m) >> 32);
+        DWORD q = slot->add
+            ? ((((key - t) >> 1) + t) >> slot->s)
+            : (t >> slot->s);
+        return key - q * d;
+    }
+    if (st == 0 && InterlockedCompareExchange(&slot->state, 1, 0) == 0) {
+        DWORD m = 0; BYTE s = 0, add = 0, isPow2 = 0;
+        ComputeMagicU32(d, &m, &s, &add, &isPow2);
+        slot->d = d;
+        slot->m = m;
+        slot->s = s;
+        slot->add = add;
+        slot->isPow2 = isPow2;
+        InterlockedExchange(&slot->state, 2);
+        DWORD t = (DWORD)(__emulu(key, m) >> 32);
+        DWORD q = add ? ((((key - t) >> 1) + t) >> s) : (t >> s);
+        return key - q * d;
+    }
+    return key % d;
+}
+
+static HashIter32* __fastcall FastHashFind(void* self, void* /*edx*/, HashIter32* outIter, const DWORD* keyPtr)
+{
+    DWORD key = *keyPtr;
+    DWORD bucketCount = *(DWORD*)((BYTE*)self + 8);
+    void** buckets = *(void***)((BYTE*)self + 4);
+    DWORD idx = FastModU32(key, bucketCount);
+    void** bptr = buckets + idx;
+    BYTE* node = (BYTE*)(*bptr);
+    while (node) {
+        if (*(DWORD*)node == key) {
+            outIter->node = node;
+            outIter->bucket = bptr;
+            return outIter;
+        }
+        node = *(BYTE**)(node + 8);
+    }
+    void** endBucket = buckets + bucketCount;
+    outIter->node = *endBucket;
+    outIter->bucket = endBucket;
+    return outIter;
+}
+
+static void InstallHashLookupOpt(BYTE* exe)
+{
+    const DWORD hashRva = 0x104E10;
+    static const BYTE expHash[16] = {
+        0x8B, 0x44, 0x24, 0x08, 0x83, 0xEC, 0x08, 0x56,
+        0x8B, 0x30, 0x33, 0xD2, 0x57, 0x8B, 0x79, 0x08
+    };
+    if (!RangeReadable((DWORD)(exe + hashRva), 16) ||
+        memcmp(exe + hashRva, expHash, sizeof(expHash)) != 0) {
+        Log("Feature11 SKIP: HashLookupOpt bytes mismatch at %p", exe + hashRva);
+        return;
+    }
+    if (InstallRawJmp(exe + hashRva, (void*)&FastHashFind, 7)) {
+        Log("Feature11 installed: HashLookupOpt (bit-exact fastmod) @ %p", exe + hashRva);
+    } else {
+        Log("Feature11 install FAILED @ %p", exe + hashRva);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 12: SapPairOpt (Sweep-and-Prune LargePairTable @ mgr+0x18)
+//   Replaces the fixed 0x2B7B (11,131)-bucket table + `(id1<<16)+id2 % 0x2B7B`
+//   hash (which degrades to 45-100+ node chains and 84% CPU in 400+ unit
+//   pileups) with a 262,144-bucket (2^18, 1MB) power-of-2 external bucket
+//   array + avalanche hash.
+//   Verified lockstep-safe: LargePairTable is NEVER iterated (pure key-value
+//   lookup); Remove (0x997D10) & inlined Remove (0x9984FF) unlink purely via
+//   node->prevPtr ([node+0x2C]) / node->next ([node+0x30]) and freelist
+//   ([tbl+0xADEC]), so they remain 100% compatible without extra hooks.
+//   Hooks (all 4 installed atomically after byte verification):
+//     - Find    @ RVA 0x597C20 (6B)
+//     - Insert  @ RVA 0x597C60 (10B)
+//     - Clear   @ RVA 0x597CD0 (7B)
+//     - Destroy @ RVA 0x598250 (7B)
+// ---------------------------------------------------------------------------
+static const DWORD SAP_EXT_MAGIC0   = 0x52413351u; // odd sentinel (never a valid aligned heap ptr)
+static const DWORD SAP_EXT_MAGIC2   = 0xA55A3351u; // second odd sentinel
+static const DWORD SAP_BUCKET_COUNT = 1u << 18;    // 262,144 buckets (1.0 MB)
+static const DWORD SAP_BUCKET_MASK  = (1u << 18) - 1u;
+static const DWORD SAP_ORIG_BUCKETS = 0x2B7Bu;     // 11,131 original inline buckets
+static volatile LONG g_sapAllocFailed = 0;
+
+typedef void* (__cdecl *PFN_EngineAlloc)(size_t sz);
+typedef void  (__cdecl *PFN_EngineFree)(void* p);
+
+static __forceinline DWORD SapPairHash(DWORD id1, DWORD id2)
+{
+    DWORD h = (id1 * 0x9E3779B1u) ^ (id2 * 0x85EBCA77u);
+    h ^= h >> 16;
+    h *= 0x21F0AAADu;
+    h ^= h >> 15;
+    return h & SAP_BUCKET_MASK;
+}
+
+static void* __fastcall SapPairFind(void* tbl, void* /*edx*/, const void* pairKey)
+{
+    DWORD id1 = *((const DWORD*)pairKey + 2);
+    DWORD id2 = *((const DWORD*)pairKey + 3);
+    DWORD* hdr = (DWORD*)tbl;
+    BYTE* node;
+    if (hdr[0] == SAP_EXT_MAGIC0 && hdr[2] == SAP_EXT_MAGIC2) {
+        void** buckets = (void**)hdr[1];
+        node = (BYTE*)buckets[SapPairHash(id1, id2)];
+    } else {
+        DWORD h = ((id1 << 16) + id2) % SAP_ORIG_BUCKETS;
+        node = (BYTE*)((void**)tbl)[h];
+    }
+    while (node) {
+        if (*(DWORD*)(node + 8) == id1 && *(DWORD*)(node + 12) == id2)
+            return node;
+        node = *(BYTE**)(node + 0x30);
+    }
+    return NULL;
+}
+
+static void* __fastcall SapPairInsert(void* tbl, void* /*edx*/, const void* pairData)
+{
+    void** freelistPtr = (void**)((BYTE*)tbl + 0xADEC);
+    BYTE* node = (BYTE*)(*freelistPtr);
+    if (node) {
+        *freelistPtr = *(void**)(node + 0x30);
+    } else {
+        node = (BYTE*)((PFN_EngineAlloc)0x004169A0)(0x34);
+        if (!node) return NULL;
+    }
+    memcpy(node, pairData, 0x2C);
+
+    DWORD id1 = *(DWORD*)(node + 8);
+    DWORD id2 = *(DWORD*)(node + 12);
+    DWORD* hdr = (DWORD*)tbl;
+
+    void** bucketSlot;
+    if (hdr[0] == SAP_EXT_MAGIC0 && hdr[2] == SAP_EXT_MAGIC2) {
+        bucketSlot = &((void**)hdr[1])[SapPairHash(id1, id2)];
+    } else if (hdr[0] != SAP_EXT_MAGIC0) {
+        void** ext = (void**)VirtualAlloc(NULL, SAP_BUCKET_COUNT * sizeof(void*),
+                                          MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (ext) {
+            // Migrate any pre-existing inline nodes before stamping hdr[0..2]
+            void** orig = (void**)tbl;
+            for (DWORD i = 0; i < SAP_ORIG_BUCKETS; i++) {
+                BYTE* cur = (BYTE*)orig[i];
+                if (cur) {
+                    orig[i] = NULL;
+                    while (cur) {
+                        BYTE* nxt = *(BYTE**)(cur + 0x30);
+                        DWORD c1 = *(DWORD*)(cur + 8);
+                        DWORD c2 = *(DWORD*)(cur + 12);
+                        void** dst = &ext[SapPairHash(c1, c2)];
+                        BYTE* oldH = (BYTE*)(*dst);
+                        *(void***)(cur + 0x2C) = dst;
+                        *(BYTE**)(cur + 0x30) = oldH;
+                        if (oldH) *(void***)(oldH + 0x2C) = (void**)(cur + 0x30);
+                        *dst = cur;
+                        cur = nxt;
+                    }
+                }
+            }
+            hdr[1] = (DWORD)ext;
+            hdr[2] = SAP_EXT_MAGIC2;
+            hdr[0] = SAP_EXT_MAGIC0;
+            bucketSlot = &ext[SapPairHash(id1, id2)];
+        } else {
+            bucketSlot = &((void**)tbl)[((id1 << 16) + id2) % SAP_ORIG_BUCKETS];
+        }
+    } else {
+        bucketSlot = &((void**)tbl)[((id1 << 16) + id2) % SAP_ORIG_BUCKETS];
+    }
+
+    BYTE* oldHead = (BYTE*)(*bucketSlot);
+    *(void***)(node + 0x2C) = bucketSlot;
+    *(BYTE**)(node + 0x30) = oldHead;
+    if (oldHead) {
+        *(void***)(oldHead + 0x2C) = (void**)(node + 0x30);
+    }
+    *bucketSlot = node;
+    return node;
+}
+
+static void __fastcall SapPairClear(void* tbl, void* /*edx*/)
+{
+    DWORD* hdr = (DWORD*)tbl;
+    void** freelistPtr = (void**)((BYTE*)tbl + 0xADEC);
+    void** buckets;
+    DWORD count;
+    if (hdr[0] == SAP_EXT_MAGIC0 && hdr[2] == SAP_EXT_MAGIC2) {
+        buckets = (void**)hdr[1];
+        count = SAP_BUCKET_COUNT;
+    } else {
+        buckets = (void**)tbl;
+        count = SAP_ORIG_BUCKETS;
+    }
+    for (DWORD i = 0; i < count; i++) {
+        BYTE* node = (BYTE*)buckets[i];
+        if (node) {
+            do {
+                BYTE* next = *(BYTE**)(node + 0x30);
+                *(void**)(node + 0x30) = *freelistPtr;
+                *freelistPtr = node;
+                node = next;
+            } while (node);
+            buckets[i] = NULL;
+        }
+    }
+}
+
+static void __fastcall SapPairDestroy(void* tbl, void* /*edx*/)
+{
+    PFN_EngineFree fnFree = (PFN_EngineFree)0x00416830;
+    DWORD* hdr = (DWORD*)tbl;
+    if (hdr[0] == SAP_EXT_MAGIC0 && hdr[2] == SAP_EXT_MAGIC2) {
+        void** buckets = (void**)hdr[1];
+        for (DWORD i = 0; i < SAP_BUCKET_COUNT; i++) {
+            BYTE* node = (BYTE*)buckets[i];
+            while (node) {
+                BYTE* next = *(BYTE**)(node + 0x30);
+                fnFree(node);
+                node = next;
+            }
+        }
+        VirtualFree(buckets, 0, MEM_RELEASE);
+        hdr[0] = 0;
+        hdr[1] = 0;
+        hdr[2] = 0;
+    } else {
+        void** buckets = (void**)tbl;
+        for (DWORD i = 0; i < SAP_ORIG_BUCKETS; i++) {
+            BYTE* node = (BYTE*)buckets[i];
+            while (node) {
+                BYTE* next = *(BYTE**)(node + 0x30);
+                fnFree(node);
+                node = next;
+            }
+            buckets[i] = NULL;
+        }
+    }
+    void** freelistPtr = (void**)((BYTE*)tbl + 0xADEC);
+    BYTE* node = (BYTE*)(*freelistPtr);
+    while (node) {
+        BYTE* next = *(BYTE**)(node + 0x30);
+        fnFree(node);
+        node = next;
+    }
+    *freelistPtr = NULL;
+}
+
+static void InstallSapPairOpt(BYTE* exe)
+{
+    const DWORD findRva    = 0x597C20;
+    const DWORD insertRva  = 0x597C60;
+    const DWORD clearRva   = 0x597CD0;
+    const DWORD destroyRva = 0x598250;
+
+    static const BYTE expFind[16]    = { 0x8B, 0x44, 0x24, 0x04, 0x53, 0x56, 0x8B, 0x70, 0x08, 0x57, 0x8B, 0x78, 0x0C, 0x8B, 0xC6, 0xC1 };
+    static const BYTE expInsert[16]  = { 0x53, 0x55, 0x8B, 0xE9, 0x8B, 0x9D, 0xEC, 0xAD, 0x00, 0x00, 0x85, 0xDB, 0x74, 0x0B, 0x8B, 0x43 };
+    static const BYTE expClear[16]   = { 0x56, 0x57, 0x33, 0xF6, 0x8B, 0x04, 0xB1, 0x85, 0xC0, 0x74, 0x1D, 0xEB, 0x03, 0x8D, 0x49, 0x00 };
+    static const BYTE expDestroy[16] = { 0x53, 0x56, 0x57, 0x8B, 0xD9, 0x33, 0xFF, 0x8B, 0x04, 0xBB, 0x85, 0xC0, 0x74, 0x14, 0x8B, 0xFF };
+
+    if (!RangeReadable((DWORD)(exe + findRva), 16)    || memcmp(exe + findRva, expFind, 16) != 0 ||
+        !RangeReadable((DWORD)(exe + insertRva), 16)  || memcmp(exe + insertRva, expInsert, 16) != 0 ||
+        !RangeReadable((DWORD)(exe + clearRva), 16)   || memcmp(exe + clearRva, expClear, 16) != 0 ||
+        !RangeReadable((DWORD)(exe + destroyRva), 16) || memcmp(exe + destroyRva, expDestroy, 16) != 0) {
+        Log("Feature12 SKIP: SapPairOpt bytes mismatch");
+        return;
+    }
+
+    // Install consumers/destructors first, then Find, then Insert (which stamps ext magic)
+    if (InstallRawJmp(exe + destroyRva, (void*)&SapPairDestroy, 7) &&
+        InstallRawJmp(exe + clearRva,   (void*)&SapPairClear,   7) &&
+        InstallRawJmp(exe + findRva,    (void*)&SapPairFind,    6) &&
+        InstallRawJmp(exe + insertRva,  (void*)&SapPairInsert, 10)) {
+        Log("Feature12 installed: SapPairOpt (262144-bucket hash) @ %p/%p/%p/%p",
+            exe + findRva, exe + insertRva, exe + clearRva, exe + destroyRva);
+    } else {
+        Log("Feature12 install FAILED");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 13: AllocBinOpt (PPMalloc::GeneralAllocator large-bin O(N^2) fix)
+//   Under 4K UltraHigh + 400+ unit combat, EA's GeneralAllocator::LinkChunk
+//   (0x00A6CD00) walks a sorted doubly-linked large-bin free list linearly
+//   (0x00A6CD70), causing 4-21s per-frame stalls while holding the allocator
+//   CRITICAL_SECTION.
+//   Fix:
+//     13A) FastLinkChunk @ RVA 0x66CD00 (5B): O(1) head/tail checks +
+//          bounded 16-step backward walk with sentinel guard (pBk != pBin).
+//          Keeps smallest chunk at head and largest chunk at tail.
+//     13B) MallocLargeBinScanDetour @ RVA 0x66E52B (5B): bounds forward scan
+//          in Malloc to 32 chunks, checks tail (largest in bin) once, then
+//          falls through to 0x00A6E570 (next larger non-empty bin via bitmap).
+// ---------------------------------------------------------------------------
+static DWORD g_mallocBinNextAddr = 0;
+static DWORD g_mallocBinHitAddr  = 0;
+
+static __forceinline DWORD GetLargeBinIndex(DWORD sz)
+{
+    DWORD c = sz >> 6;
+    if (c <= 0x20u) return c + 0x38u;
+    c = sz >> 9;
+    if (c <= 0x14u) return c + 0x5Bu;
+    c = sz >> 12;
+    if (c <= 0x0Au) return c + 0x6Eu;
+    c = sz >> 15;
+    if (c <= 0x04u) return c + 0x77u;
+    c = sz >> 18;
+    if (c <= 0x02u) return c + 0x7Cu;
+    return 0x7Eu;
+}
+
+static void __fastcall FastLinkChunk(void* self, void* /*edx*/, void* pChunk, DWORD nChunkSize, DWORD bRemoveFromUnsorted)
+{
+    BYTE* alloc = (BYTE*)self;
+    BYTE* chunk = (BYTE*)pChunk;
+
+    if ((bRemoveFromUnsorted & 0xFFu) != 0) {
+        BYTE* next = *(BYTE**)(chunk + 8);
+        BYTE* unsorted = alloc + 0x30;
+        *(BYTE**)(unsorted + 8) = next;
+        *(BYTE**)(next + 0xC) = unsorted;
+    }
+
+    DWORD binIdx;
+    BYTE* pBin;
+    BYTE* pBk;
+    BYTE* pFwd;
+
+    if (nChunkSize < 0x200u) {
+        binIdx = nChunkSize >> 3;
+        pBin = alloc + binIdx * 8 + 0x28;
+        pBk  = *(BYTE**)(pBin + 0xC);
+        pFwd = pBin;
+    } else {
+        binIdx = GetLargeBinIndex(nChunkSize);
+        pBin = alloc + binIdx * 8 + 0x28;
+        pBk  = *(BYTE**)(pBin + 0xC);
+        pFwd = pBin;
+        if (pBin != pBk) {
+            BYTE* first = *(BYTE**)(pBin + 8);
+            DWORD firstSz = (*(DWORD*)(first + 4)) & 0x7FFFFFF8u;
+            if (nChunkSize <= firstSz) {
+                // Smallest (or tied) -> insert at front in O(1)
+                pBk  = pBin;
+                pFwd = first;
+            } else {
+                DWORD tailSz = (*(DWORD*)(pBk + 4)) & 0x7FFFFFF8u;
+                if (nChunkSize >= tailSz) {
+                    // Largest (or tied) -> insert at back in O(1)
+                    pFwd = *(BYTE**)(pBk + 8);
+                } else {
+                    // Bounded backward walk (<= 16 steps) with sentinel guard
+                    int steps = 16;
+                    do {
+                        pBk = *(BYTE**)(pBk + 0xC);
+                        if (pBk == pBin) break;
+                        DWORD curSz = (*(DWORD*)(pBk + 4)) & 0x7FFFFFF8u;
+                        if (nChunkSize >= curSz) break;
+                    } while (--steps > 0);
+                    pFwd = *(BYTE**)(pBk + 8);
+                }
+            }
+        }
+    }
+
+    *(DWORD*)(alloc + (binIdx >> 5) * 4 + 0x430) |= (1u << (binIdx & 31u));
+    *(BYTE**)(chunk + 8) = pFwd;
+    *(BYTE**)(chunk + 0xC) = pBk;
+    *(BYTE**)(pBk + 8) = chunk;
+    *(BYTE**)(pFwd + 0xC) = chunk;
+}
+
+static void __declspec(naked) MallocLargeBinScanDetour()
+{
+    __asm {
+        cmp ecx, esi
+        je mlbs_not_found
+        mov edi, 32
+    mlbs_loop:
+        mov edx, dword ptr [ecx + 4]
+        and edx, 0x7FFFFFF8
+        cmp edx, ebx
+        jb mlbs_next
+        mov eax, dword ptr [ebp + 0x468]
+        test eax, eax
+        je mlbs_found
+        cmp dword ptr [esp + 0x1C], 0
+        je mlbs_low
+        lea eax, [ecx + edx]
+        cmp eax, dword ptr [ebp + 0x468]
+        jae mlbs_found
+        jmp mlbs_next
+    mlbs_low:
+        cmp ecx, eax
+        jb mlbs_found
+    mlbs_next:
+        mov ecx, dword ptr [ecx + 8]
+        cmp ecx, esi
+        je mlbs_not_found
+        dec edi
+        jnz mlbs_loop
+        // Forward scan capped at 32 -> check tail (largest chunk in bin) once
+        mov ecx, dword ptr [esi + 0xC]
+        cmp ecx, esi
+        je mlbs_not_found
+        mov edx, dword ptr [ecx + 4]
+        and edx, 0x7FFFFFF8
+        cmp edx, ebx
+        jb mlbs_not_found
+        mov eax, dword ptr [ebp + 0x468]
+        test eax, eax
+        je mlbs_found
+        cmp dword ptr [esp + 0x1C], 0
+        je mlbs_tail_low
+        lea eax, [ecx + edx]
+        cmp eax, dword ptr [ebp + 0x468]
+        jae mlbs_found
+        jmp mlbs_not_found
+    mlbs_tail_low:
+        cmp ecx, eax
+        jb mlbs_found
+    mlbs_not_found:
+        jmp dword ptr [g_mallocBinNextAddr]
+    mlbs_found:
+        jmp dword ptr [g_mallocBinHitAddr]
+    }
+}
+
+static void InstallAllocBinOpt(BYTE* exe)
+{
+    const DWORD linkRva = 0x66CD00;
+    const DWORD scanRva = 0x66E52B;
+    static const BYTE expLink[16] = {
+        0x80, 0x7C, 0x24, 0x0C, 0x00, 0x53, 0x55, 0x8B,
+        0x6C, 0x24, 0x0C, 0x56, 0x57, 0x8B, 0xD9, 0x74
+    };
+    static const BYTE expScan[16] = {
+        0x3B, 0xCE, 0x74, 0x41, 0x90, 0x8B, 0x51, 0x04,
+        0x81, 0xE2, 0xF8, 0xFF, 0xFF, 0x7F, 0x3B, 0xD3
+    };
+    if (!RangeReadable((DWORD)(exe + linkRva), 16) || memcmp(exe + linkRva, expLink, 16) != 0 ||
+        !RangeReadable((DWORD)(exe + scanRva), 16) || memcmp(exe + scanRva, expScan, 16) != 0) {
+        Log("Feature13 SKIP: AllocBinOpt bytes mismatch");
+        return;
+    }
+    g_mallocBinNextAddr = (DWORD)(exe + 0x66E570);
+    g_mallocBinHitAddr  = (DWORD)(exe + 0x66E8DB);
+    if (InstallRawJmp(exe + linkRva, (void*)&FastLinkChunk, 5) &&
+        InstallRawJmp(exe + scanRva, (void*)&MallocLargeBinScanDetour, 5)) {
+        Log("Feature13 installed: AllocBinOpt (O(1) large-bin link+scan) @ %p/%p",
+            exe + linkRva, exe + scanRva);
+    } else {
+        Log("Feature13 install FAILED");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 14: PathfindOverlapOpt (100% bit-exact, lockstep-safe)
+//   Live 4K profiling showed 47.3% of total CPU in SmallPairTable collision
+//   dispatch (0x009980E0) calling onCollide(A,B) + onCollide(B,A) ->
+//   0x006EF7A0 -> 0x00694AA0 -> CheckGoalOverlap (0x00693000) -> sub_68E960.
+//   14A: Generation-keyed 16384-slot direct-mapped memoization cache on
+//        CheckGoalOverlap (RVA 0x293000, sole caller 0x00694BAC, void __cdecl).
+//        Invalidated atomically (g_pfCellGen += 2, always odd, never 0) by
+//        ALL cell-list, cell-type (bridge/deck type==5), dirty-region rebuild,
+//        and grid-teardown mutators in the binary:
+//          - CellNodeAlloc        (RVA 0x293360, 7B, sole caller 0x006A789A)
+//          - RemoveObjFromCells   (RVA 0x2982C0, 7B, sole caller of ClearCellsRange)
+//          - SetCellType          (RVA 0x288610, 5B, writes type==5 / type==0)
+//          - UpdateCellType       (RVA 0x2A7900, 6B, mutates cell type nibble)
+//          - ClearCellType        (RVA 0x294BD0, 6B, clears cell type nibble)
+//          - DirtyRegionRebuild   (RVA 0x2A54A0, 6B, rebuilds layer subgrids)
+//          - SubgridRebuild       (RVA 0x294DE0, 6B, direct subgrid rebuild via 0x695E40)
+//          - SubgridDescRebuild   (RVA 0x298520, 7B, subgrid descriptor/bounds/array rebuild via 0x699C60)
+//          - GridPostUpdate       (RVA 0x2A4430, 6B, deferred dirty-flag grid update)
+//          - GridReset            (RVA 0x2ADA80, 6B, clears grid+8 active flag & resets grid)
+//          - GridInit             (RVA 0x2ADB10, 6B, initializes grid & sets grid+8=1)
+//          - GridTeardown         (RVA 0x294C80, 7B, tears down pathfind grid)
+//        plus grid pointer in cache key, bypass caching when grid==NULL or grid[8]==0,
+//        and per-frame bump in HookedPresentWrap as belt-and-suspenders.
+//   14B: Skip redundant double cell lookup in sub_68E960 (RVA 0x28EC39, 8B)
+//        when ownerLayer ([ctx->ownerObj + 0x454]) == queryLayer ([esp+0x58]).
+// ---------------------------------------------------------------------------
+struct PfOverlapCtx {
+    void* ownerObj;   // +0x00
+    DWORD otherObj;   // +0x04
+    BYTE  found;      // +0x08
+    BYTE  pad[3];
+};
+
+struct PfMemoEntry {
+    volatile DWORD gen; // 0 = empty; always odd when populated
+    DWORD gridPtr;
+    DWORD cx;
+    DWORD cy;
+    DWORD sx;
+    DWORD sy;
+    DWORD angleBits;
+    DWORD layer;
+    DWORD ownerLayer;
+    DWORD otherObj;
+    BYTE  found;
+    BYTE  pad[3];
+};
+
+static const DWORD PF_MEMO_SIZE = 16384; // 704 KB in .bss
+static PfMemoEntry g_pfMemoTable[PF_MEMO_SIZE];
+
+typedef void (__cdecl *PFN_CheckGoalOverlap)(
+    const DWORD* center, const DWORD* shape, DWORD angleBits, DWORD layer, PfOverlapCtx* ctx);
+static PFN_CheckGoalOverlap g_origCheckGoalOverlap = NULL;
+static void* g_origCellNodeAlloc = NULL;
+static void* g_origRemoveObjFromCells = NULL;
+static void* g_origSetCellType = NULL;
+static void* g_origUpdateCellType = NULL;
+static void* g_origClearCellType = NULL;
+static void* g_origDirtyRegionRebuild = NULL;
+static void* g_origSubgridRebuild = NULL;
+static void* g_origSubgridDescRebuild = NULL;
+static void* g_origGridPostUpdate = NULL;
+static void* g_origGridReset = NULL;
+static void* g_origGridInit = NULL;
+static void* g_origGridTeardown = NULL;
+
+static void __declspec(naked) HookedCellNodeAlloc()
+{
+    __asm {
+        lock add dword ptr [g_pfCellGen], 2
+        jmp dword ptr [g_origCellNodeAlloc]
+    }
+}
+
+static void __declspec(naked) HookedRemoveObjFromCells()
+{
+    __asm {
+        lock add dword ptr [g_pfCellGen], 2
+        jmp dword ptr [g_origRemoveObjFromCells]
+    }
+}
+
+static void __declspec(naked) HookedSetCellType()
+{
+    __asm {
+        lock add dword ptr [g_pfCellGen], 2
+        jmp dword ptr [g_origSetCellType]
+    }
+}
+
+static void __declspec(naked) HookedUpdateCellType()
+{
+    __asm {
+        lock add dword ptr [g_pfCellGen], 2
+        jmp dword ptr [g_origUpdateCellType]
+    }
+}
+
+static void __declspec(naked) HookedClearCellType()
+{
+    __asm {
+        lock add dword ptr [g_pfCellGen], 2
+        jmp dword ptr [g_origClearCellType]
+    }
+}
+
+static void __declspec(naked) HookedDirtyRegionRebuild()
+{
+    __asm {
+        lock add dword ptr [g_pfCellGen], 2
+        jmp dword ptr [g_origDirtyRegionRebuild]
+    }
+}
+
+static void __declspec(naked) HookedSubgridRebuild()
+{
+    __asm {
+        lock add dword ptr [g_pfCellGen], 2
+        jmp dword ptr [g_origSubgridRebuild]
+    }
+}
+
+static void __declspec(naked) HookedSubgridDescRebuild()
+{
+    __asm {
+        lock add dword ptr [g_pfCellGen], 2
+        jmp dword ptr [g_origSubgridDescRebuild]
+    }
+}
+
+static void __declspec(naked) HookedGridPostUpdate()
+{
+    __asm {
+        lock add dword ptr [g_pfCellGen], 2
+        jmp dword ptr [g_origGridPostUpdate]
+    }
+}
+
+static void __declspec(naked) HookedGridReset()
+{
+    __asm {
+        lock add dword ptr [g_pfCellGen], 2
+        jmp dword ptr [g_origGridReset]
+    }
+}
+
+static void __declspec(naked) HookedGridInit()
+{
+    __asm {
+        lock add dword ptr [g_pfCellGen], 2
+        jmp dword ptr [g_origGridInit]
+    }
+}
+
+static void __declspec(naked) HookedGridTeardown()
+{
+    __asm {
+        lock add dword ptr [g_pfCellGen], 2
+        jmp dword ptr [g_origGridTeardown]
+    }
+}
+
+static void __cdecl HookedCheckGoalOverlap(
+    const DWORD* center, const DWORD* shape, DWORD angleBits, DWORD layer, PfOverlapCtx* ctx)
+{
+    const BYTE* pfMgr = *(const BYTE* const*)0x00CE3E30;
+    const BYTE* grid  = pfMgr ? *(const BYTE* const*)(pfMgr + 0x28) : NULL;
+    if (!center || !shape || !ctx || !ctx->ownerObj || !grid || *(grid + 8) == 0) {
+        g_origCheckGoalOverlap(center, shape, angleBits, layer, ctx);
+        return;
+    }
+
+    DWORD gen        = g_pfCellGen;
+    DWORD gridPtr    = (DWORD)grid;
+    DWORD cx         = center[0];
+    DWORD cy         = center[1];
+    DWORD sx         = shape[0];
+    DWORD sy         = shape[1];
+    DWORD ownerLayer = *(const DWORD*)((const BYTE*)ctx->ownerObj + 0x454);
+    DWORD otherObj   = ctx->otherObj;
+
+    DWORD h = (cx * 0x9E3779B1u) ^ (cy * 0x85EBCA77u) ^ (otherObj * 0xC2B2AE3Du);
+    h ^= (sx * 0x27D4EB2Fu) ^ (sy * 0x165667B1u) ^ angleBits;
+    h ^= (layer << 16) ^ ownerLayer ^ (gridPtr >> 4);
+    h ^= h >> 16;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+
+    PfMemoEntry& e = g_pfMemoTable[h & (PF_MEMO_SIZE - 1)];
+    if (e.gen == gen &&
+        e.gridPtr == gridPtr &&
+        e.cx == cx && e.cy == cy &&
+        e.sx == sx && e.sy == sy &&
+        e.angleBits == angleBits &&
+        e.layer == layer &&
+        e.ownerLayer == ownerLayer &&
+        e.otherObj == otherObj &&
+        g_pfCellGen == gen) {
+        g_pfMemoHits++;
+        if (e.found) ctx->found = 1;
+        return;
+    }
+
+    g_pfMemoMisses++;
+    BYTE prevFound = ctx->found;
+    ctx->found = 0;
+    g_origCheckGoalOverlap(center, shape, angleBits, layer, ctx);
+    BYTE resFound = ctx->found;
+    if (prevFound) ctx->found = 1;
+
+    if (g_pfCellGen == gen) {
+        e.gen        = 0;
+        e.gridPtr    = gridPtr;
+        e.cx         = cx;
+        e.cy         = cy;
+        e.sx         = sx;
+        e.sy         = sy;
+        e.angleBits  = angleBits;
+        e.layer      = layer;
+        e.ownerLayer = ownerLayer;
+        e.otherObj   = otherObj;
+        e.found      = resFound;
+        e.gen        = gen;
+    }
+}
+
+static DWORD g_pfCellSlowAddr = 0;
+static DWORD g_pfCellFastAddr = 0;
+static DWORD g_pfCellSkipAddr = 0;
+
+static void __declspec(naked) PfSkipDupLookupDetour()
+{
+    __asm {
+        test eax, eax
+        je   L_skip
+        mov  ecx, dword ptr [esp + 0x5C]
+        mov  ecx, dword ptr [ecx]
+        mov  edx, dword ptr [ecx + 0x454]
+        cmp  edx, dword ptr [esp + 0x58]
+        je   L_fast
+        jmp  dword ptr [g_pfCellSlowAddr]
+    L_fast:
+        jmp  dword ptr [g_pfCellFastAddr]
+    L_skip:
+        jmp  dword ptr [g_pfCellSkipAddr]
+    }
+}
+
+static void InstallPathfindOverlapOpt(BYTE* exe)
+{
+    // 14A: Memoization on CheckGoalOverlap (RVA 0x293000) + ALL mutator invalidators
+    const DWORD allocRva   = 0x293360;
+    const DWORD remRva     = 0x2982C0;
+    const DWORD setTypeRva = 0x288610;
+    const DWORD updTypeRva = 0x2A7900;
+    const DWORD clrTypeRva = 0x294BD0;
+    const DWORD dirtyRva   = 0x2A54A0;
+    const DWORD subRbdRva  = 0x294DE0;
+    const DWORD descRbdRva = 0x298520;
+    const DWORD postUpdRva = 0x2A4430;
+    const DWORD resetRva   = 0x2ADA80;
+    const DWORD initRva    = 0x2ADB10;
+    const DWORD tearRva    = 0x294C80;
+    const DWORD chkRva     = 0x293000;
+    static const BYTE expAlloc[7]   = { 0x55, 0x56, 0x8B, 0xF1, 0x8D, 0x6E, 0x10 };
+    static const BYTE expRem[7]     = { 0x51, 0x53, 0x56, 0x8B, 0x74, 0x24, 0x10 };
+    static const BYTE expSetType[5] = { 0x56, 0x8B, 0x31, 0x85, 0xF6 };
+    static const BYTE expUpdType[6] = { 0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x0C };
+    static const BYTE expClrType[6] = { 0x8B, 0x51, 0x0C, 0x56, 0x8B, 0xF2 };
+    static const BYTE expDirty[6]   = { 0x53, 0x55, 0x56, 0x57, 0x8B, 0xF9 };
+    static const BYTE expSubRbd[6]  = { 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00 };
+    static const BYTE expDescRbd[7] = { 0x83, 0xEC, 0x20, 0x53, 0x56, 0x8B, 0xF1 };
+    static const BYTE expPostUpd[6] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8 };
+    static const BYTE expReset[6]   = { 0x53, 0x56, 0x8B, 0xF1, 0x8B, 0x0E };
+    static const BYTE expInit[6]    = { 0x83, 0xEC, 0x1C, 0x53, 0x55, 0x56 };
+    static const BYTE expTear[7]    = { 0x83, 0xEC, 0x08, 0x53, 0x57, 0x8B, 0xD9 };
+    static const BYTE expChk[5]     = { 0xA1, 0x30, 0x3E, 0xCE, 0x00 };
+
+    bool ok14A = false;
+    if (!RangeReadable((DWORD)(exe + allocRva),   16) || memcmp(exe + allocRva,   expAlloc,   7) != 0 ||
+        !RangeReadable((DWORD)(exe + remRva),     16) || memcmp(exe + remRva,     expRem,     7) != 0 ||
+        !RangeReadable((DWORD)(exe + setTypeRva), 16) || memcmp(exe + setTypeRva, expSetType, 5) != 0 ||
+        !RangeReadable((DWORD)(exe + updTypeRva), 16) || memcmp(exe + updTypeRva, expUpdType, 6) != 0 ||
+        !RangeReadable((DWORD)(exe + clrTypeRva), 16) || memcmp(exe + clrTypeRva, expClrType, 6) != 0 ||
+        !RangeReadable((DWORD)(exe + dirtyRva),   16) || memcmp(exe + dirtyRva,   expDirty,   6) != 0 ||
+        !RangeReadable((DWORD)(exe + subRbdRva),  16) || memcmp(exe + subRbdRva,  expSubRbd,  6) != 0 ||
+        !RangeReadable((DWORD)(exe + descRbdRva), 16) || memcmp(exe + descRbdRva, expDescRbd, 7) != 0 ||
+        !RangeReadable((DWORD)(exe + postUpdRva), 16) || memcmp(exe + postUpdRva, expPostUpd, 6) != 0 ||
+        !RangeReadable((DWORD)(exe + resetRva),   16) || memcmp(exe + resetRva,   expReset,   6) != 0 ||
+        !RangeReadable((DWORD)(exe + initRva),    16) || memcmp(exe + initRva,    expInit,    6) != 0 ||
+        !RangeReadable((DWORD)(exe + tearRva),    16) || memcmp(exe + tearRva,    expTear,    7) != 0 ||
+        !RangeReadable((DWORD)(exe + chkRva),     16) || memcmp(exe + chkRva,     expChk,     5) != 0) {
+        Log("Feature14A SKIP: PathfindOverlapOpt bytes mismatch");
+    } else {
+        // Install ALL mutator invalidators FIRST so CheckGoalOverlap never sees an unhooked mutator
+        if (InstallInlineHook(exe + allocRva,   (void*)&HookedCellNodeAlloc,      7, &g_origCellNodeAlloc) &&
+            InstallInlineHook(exe + remRva,     (void*)&HookedRemoveObjFromCells, 7, &g_origRemoveObjFromCells) &&
+            InstallInlineHook(exe + setTypeRva, (void*)&HookedSetCellType,        5, &g_origSetCellType) &&
+            InstallInlineHook(exe + updTypeRva, (void*)&HookedUpdateCellType,     6, &g_origUpdateCellType) &&
+            InstallInlineHook(exe + clrTypeRva, (void*)&HookedClearCellType,      6, &g_origClearCellType) &&
+            InstallInlineHook(exe + dirtyRva,   (void*)&HookedDirtyRegionRebuild, 6, &g_origDirtyRegionRebuild) &&
+            InstallInlineHook(exe + subRbdRva,  (void*)&HookedSubgridRebuild,     6, &g_origSubgridRebuild) &&
+            InstallInlineHook(exe + descRbdRva, (void*)&HookedSubgridDescRebuild, 7, &g_origSubgridDescRebuild) &&
+            InstallInlineHook(exe + postUpdRva, (void*)&HookedGridPostUpdate,     6, &g_origGridPostUpdate) &&
+            InstallInlineHook(exe + resetRva,   (void*)&HookedGridReset,          6, &g_origGridReset) &&
+            InstallInlineHook(exe + initRva,    (void*)&HookedGridInit,           6, &g_origGridInit) &&
+            InstallInlineHook(exe + tearRva,    (void*)&HookedGridTeardown,       7, &g_origGridTeardown) &&
+            InstallInlineHook(exe + chkRva,     (void*)&HookedCheckGoalOverlap,   5, (void**)&g_origCheckGoalOverlap)) {
+            ok14A = true;
+            Log("Feature14A installed: CheckGoalOverlap memoization @ %p (12 mutators hooked)",
+                exe + chkRva);
+        } else {
+            Log("Feature14A install FAILED");
+        }
+    }
+
+    // 14B: Skip redundant double cell lookup in sub_68E960 (RVA 0x28EC39, 8B)
+    const DWORD dupRva = 0x28EC39;
+    static const BYTE expDup[8] = { 0x85, 0xC0, 0x0F, 0x84, 0xD0, 0x00, 0x00, 0x00 };
+    bool ok14B = false;
+    if (!RangeReadable((DWORD)(exe + dupRva), 16) || memcmp(exe + dupRva, expDup, 8) != 0) {
+        Log("Feature14B SKIP: sub_68E960 dup-lookup bytes mismatch at %p", exe + dupRva);
+    } else {
+        g_pfCellSlowAddr = (DWORD)(exe + 0x28EC41);
+        g_pfCellFastAddr = (DWORD)(exe + 0x28ECE8);
+        g_pfCellSkipAddr = (DWORD)(exe + 0x28ED11);
+        if (InstallRawJmp(exe + dupRva, (void*)&PfSkipDupLookupDetour, 8)) {
+            ok14B = true;
+            Log("Feature14B installed: sub_68E960 skip-dup-lookup @ %p (fast=%p)",
+                exe + dupRva, (void*)g_pfCellFastAddr);
+        } else {
+            Log("Feature14B install FAILED");
+        }
+    }
+    (void)ok14A;
+    (void)ok14B;
+}
+
+// ---------------------------------------------------------------------------
+// Feature 9: DesyncLog (RVA 0x204498, 5B) + Per-Frame CRC Ring Buffer
+//            (RVA 0x226782, 6B) -- rate-limited multiplayer CRC forensics
+//   - 0x00626782: 89 44 24 08 EB 08 (mov [esp+8], eax; jmp 0x626790)
+//   - 0x00604498: 68 28 D5 C0 00 (push L"GameLogic...")
+//   On DesyncCheck entry: EAX = localCRC, [ESI] = remoteCRC
+// ---------------------------------------------------------------------------
+struct CrcRingEntry {
+    DWORD frame;
+    DWORD crc;
+    DWORD mode;
+};
+static const int CRC_RING_SIZE = 4096;
+static CrcRingEntry g_crcRing[CRC_RING_SIZE];
+static volatile LONG g_crcRingIdx = 0;
+
+static DWORD g_crcSampleRetAddr = 0;
+static DWORD g_desyncRetAddr = 0;
+static DWORD g_lastDesyncLogFrame = 0;
+static DWORD g_lastDesyncDumpFrame = 0;
+
+static void __stdcall RecordFrameCrc(DWORD crc)
+{
+    DWORD frame = 0, mode = 0;
+    GetGameFrameAndMode(&frame, &mode);
+    LONG idx = InterlockedIncrement(&g_crcRingIdx) - 1;
+    CrcRingEntry& e = g_crcRing[(DWORD)idx & (CRC_RING_SIZE - 1)];
+    e.frame = frame;
+    e.crc   = crc;
+    e.mode  = mode;
+}
+
+static void __declspec(naked) CrcSampleDetour()
+{
+    __asm {
+        mov dword ptr [esp + 8], eax
+        pushad
+        pushfd
+        sub esp, 8
+        push eax
+        call RecordFrameCrc
+        add esp, 8
+        popfd
+        popad
+        jmp dword ptr [g_crcSampleRetAddr]
+    }
+}
+
+static void DumpCrcRingToFile(LONG desyncSeq, DWORD frame, DWORD mode,
+                              DWORD localCrc, DWORD remoteCrc, DWORD mxcsr, WORD fpcw)
+{
+    char path[MAX_PATH];
+    FmtBuf(path, sizeof(path), "%sRA3Fix_desync_crc.log", g_dllDir);
+    HANDLE f = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char hdr[512];
+    int hlen = FmtBuf(hdr, sizeof(hdr),
+        "\r\n=== DESYNC #%ld [%04u-%02u-%02u %02u:%02u:%02u.%03u] frame=%u mode=%u curCRC=0x%08X refCRC=0x%08X mxcsr=0x%08X fpcw=0x%04X smUaf=%ld setNext=%ld pfEarly=%ld pfMiss=%ld ===\r\n",
+        desyncSeq, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+        frame, mode, localCrc, remoteCrc, mxcsr, (unsigned)fpcw,
+        g_smUafPrevented, g_setNextSkips, g_pfEarlyExits, g_pfMisses);
+    DWORD w;
+    WriteFile(f, hdr, (DWORD)hlen, &w, NULL);
+
+    LONG total = g_crcRingIdx;
+    int count = (total < 256) ? (int)total : 256;
+    LONG start = total - count;
+    char line[96];
+    for (int i = 0; i < count; i++) {
+        const CrcRingEntry& e = g_crcRing[(DWORD)(start + i) & (CRC_RING_SIZE - 1)];
+        int llen = FmtBuf(line, sizeof(line), "frame=%u crc=0x%08X mode=%u\r\n",
+                          e.frame, e.crc, e.mode);
+        WriteFile(f, line, (DWORD)llen, &w, NULL);
+    }
+    CloseHandle(f);
+}
+
+static void __stdcall LogDesyncEvent(DWORD curCrc, DWORD refCrc)
+{
+    LONG cnt = InterlockedIncrement(&g_desyncCount);
+    DWORD frame = 0, mode = 0;
+    GetGameFrameAndMode(&frame, &mode);
+    if (cnt <= 10 || (frame >= g_lastDesyncLogFrame + 300) || (frame < g_lastDesyncLogFrame)) {
+        g_lastDesyncLogFrame = frame;
+        DWORD mxcsr = 0;
+        WORD fpcw = 0;
+        ReadFpControlWords(&mxcsr, &fpcw);
+        SIZE_T freeVa = 0, maxFree = 0;
+        QueryVirtualMemoryStats(&freeVa, &maxFree);
+        Log("DESYNC #%ld! frame=%u mode=%u curCRC=0x%08X refCRC=0x%08X mxcsr=0x%08X fpcw=0x%04X freeVA=%uMB maxContig=%uMB smUaf=%ld setNext=%ld pfEarly=%ld",
+            cnt, frame, mode, curCrc, refCrc, mxcsr, (unsigned)fpcw,
+            (unsigned)(freeVa >> 20), (unsigned)(maxFree >> 20),
+            g_smUafPrevented, g_setNextSkips, g_pfEarlyExits);
+        if (g_lastDesyncDumpFrame == 0 || frame < g_lastDesyncDumpFrame || (frame - g_lastDesyncDumpFrame) >= 900) {
+            g_lastDesyncDumpFrame = frame;
+            DumpCrcRingToFile(cnt, frame, mode, curCrc, refCrc, mxcsr, fpcw);
+            Log("DESYNC #%ld CRC history (up to 256 frames) dumped to RA3Fix_desync_crc.log", cnt);
+        }
+    }
+}
+
+static void __declspec(naked) DesyncDetour()
+{
+    __asm {
+        pushad
+        pushfd
+        sub esp, 8
+        mov edx, dword ptr [esi]
+        push edx
+        push eax
+        call LogDesyncEvent
+        add esp, 8
+        popfd
+        popad
+        push 0x00C0D528
+        jmp dword ptr [g_desyncRetAddr]
+    }
+}
+
+static void InstallDesyncLogHook(BYTE* exe)
+{
+    bool crcOk = false;
+    bool dsOk = false;
+
+    const DWORD crcRva = 0x226782;
+    static const BYTE expCrc[6] = { 0x89, 0x44, 0x24, 0x08, 0xEB, 0x08 };
+    if (!RangeReadable((DWORD)(exe + crcRva), 16) ||
+        memcmp(exe + crcRva, expCrc, sizeof(expCrc)) != 0) {
+        Log("Feature9 SKIP: CrcSample bytes mismatch at %p", exe + crcRva);
+    } else {
+        g_crcSampleRetAddr = (DWORD)(exe + 0x226790);
+        if (InstallRawJmp(exe + crcRva, (void*)&CrcSampleDetour, 6)) {
+            crcOk = true;
+            Log("Feature9 installed: Per-frame CRC ring buffer @ %p (ret=%p)",
+                exe + crcRva, (void*)g_crcSampleRetAddr);
+        } else {
+            Log("Feature9 CrcSample install FAILED @ %p", exe + crcRva);
+        }
+    }
+
+    const DWORD dsRva = 0x204498;
+    static const BYTE expDs[5] = { 0x68, 0x28, 0xD5, 0xC0, 0x00 };
+    if (!RangeReadable((DWORD)(exe + dsRva), 16) ||
+        memcmp(exe + dsRva, expDs, sizeof(expDs)) != 0) {
+        Log("Feature9 SKIP: DesyncLog bytes mismatch at %p", exe + dsRva);
+    } else {
+        g_desyncRetAddr = (DWORD)(exe + dsRva + 5);
+        if (InstallRawJmp(exe + dsRva, (void*)&DesyncDetour, 5)) {
+            dsOk = true;
+            Log("Feature9 installed: DesyncLog @ %p (ret=%p)", exe + dsRva, (void*)g_desyncRetAddr);
+        } else {
+            Log("Feature9 install FAILED @ %p", exe + dsRva);
+        }
+    }
+
+    // NOTE: Do NOT force 0x00CE2F5A (-verifyClientCRC) = 1: in Corona skirmish/MP
+    // maps that debug flag triggers XferSave::openBlock (0x0098FAA0) with NULL File*
+    // and crashes at 0x0098FAB4 on frame=0. MP desyncs still trigger 0x00604498 naturally.
+    (void)crcOk;
+    (void)dsOk;
+}
+
+// ---------------------------------------------------------------------------
+// Feature 10: CrashDiag + MiniDump + 32-bit VA Watermark + HangWatchdog
+// ---------------------------------------------------------------------------
+typedef BOOL (WINAPI *PFN_MiniDumpWriteDump)(
+    HANDLE hProcess, DWORD ProcessId, HANDLE hFile, MINIDUMP_TYPE DumpType,
+    PMINIDUMP_EXCEPTION_INFORMATION ExceptionParam,
+    PMINIDUMP_USER_STREAM_INFORMATION UserStreamParam,
+    PMINIDUMP_CALLBACK_INFORMATION CallbackParam);
+
+static HMODULE g_hDbgHelp = NULL;
+static PFN_MiniDumpWriteDump g_pfnMiniDumpWriteDump = NULL;
+static LPTOP_LEVEL_EXCEPTION_FILTER g_prevExceptionFilter = NULL;
+static volatile LONG g_inCrash = 0;
+static volatile LONG g_inDump  = 0;
+
+static void PreloadDbgHelp()
+{
+    // Prefer modern System32\dbghelp.dll over the 2005-era dbghelp.dll bundled in RA3\Data.
+    char sysDir[MAX_PATH] = {0};
+    char dbgPath[MAX_PATH + 32] = {0};
+    const char* src = "none";
+    UINT n = GetSystemDirectoryA(sysDir, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        FmtBuf(dbgPath, sizeof(dbgPath), "%s\\dbghelp.dll", sysDir);
+        g_hDbgHelp = LoadLibraryA(dbgPath);
+        if (g_hDbgHelp) src = "System32";
+    }
+    if (!g_hDbgHelp) {
+        FmtBuf(dbgPath, sizeof(dbgPath), "%sdbghelp.dll", g_dllDir);
+        if (GetFileAttributesA(dbgPath) != INVALID_FILE_ATTRIBUTES) {
+            g_hDbgHelp = LoadLibraryA(dbgPath);
+            if (g_hDbgHelp) src = "local";
+        }
+    }
+    if (!g_hDbgHelp) {
+        g_hDbgHelp = LoadLibraryA("dbghelp.dll");
+        if (g_hDbgHelp) src = "default";
+    }
+    if (g_hDbgHelp) {
+        g_pfnMiniDumpWriteDump = (PFN_MiniDumpWriteDump)GetProcAddress(g_hDbgHelp, "MiniDumpWriteDump");
+    }
+    Log("Feature10: dbghelp=%p (%s) MiniDumpWriteDump=%p", g_hDbgHelp, src, g_pfnMiniDumpWriteDump);
+}
+
+static void WriteMiniDumpSafe(EXCEPTION_POINTERS* ep, const char* tag)
+{
+    if (!g_pfnMiniDumpWriteDump) return;
+    if (InterlockedCompareExchange(&g_inDump, 1, 0) != 0) return;
+
+    HANDLE hf = INVALID_HANDLE_VALUE;
+    __try {
+        __try {
+            SYSTEMTIME st;
+            GetLocalTime(&st);
+            LONG seq = InterlockedIncrement(&g_dumpSeq);
+            char dmpPath[MAX_PATH];
+            FmtBuf(dmpPath, sizeof(dmpPath), "%sRA3Fix_%s_%04u%02u%02u_%02u%02u%02u_%03u_%ld.dmp",
+                g_dllDir, tag, st.wYear, st.wMonth, st.wDay,
+                st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, seq);
+            hf = CreateFileA(dmpPath, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) {
+                MINIDUMP_EXCEPTION_INFORMATION mei;
+                mei.ThreadId = GetCurrentThreadId();
+                mei.ExceptionPointers = ep;
+                mei.ClientPointers = FALSE;
+                MINIDUMP_TYPE mtype = (MINIDUMP_TYPE)(MiniDumpNormal | MiniDumpWithThreadInfo);
+                BOOL ok = g_pfnMiniDumpWriteDump(
+                    GetCurrentProcess(), GetCurrentProcessId(), hf, mtype,
+                    ep ? &mei : NULL, NULL, NULL);
+                Log("MiniDump(%s) ok=%d path=%s", tag, ok ? 1 : 0, dmpPath);
+            }
+        } __finally {
+            if (hf != INVALID_HANDLE_VALUE) {
+                CloseHandle(hf);
+                hf = INVALID_HANDLE_VALUE;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("MiniDump(%s) FAILED with exception 0x%08X", tag, GetExceptionCode());
+    }
+    InterlockedExchange(&g_inDump, 0);
+}
+
+static LONG WINAPI CrashExceptionFilter(EXCEPTION_POINTERS* ep)
+{
+    if (InterlockedCompareExchange(&g_inCrash, 1, 0) != 0) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    __try {
+        DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+        DWORD addr = ep && ep->ExceptionRecord ? (DWORD)(DWORD_PTR)ep->ExceptionRecord->ExceptionAddress : 0;
+        char loc[128];
+        FormatAddrWithModule(addr, loc, sizeof(loc));
+        DWORD frame = 0, mode = 0;
+        GetGameFrameAndMode(&frame, &mode);
+        SIZE_T freeVa = 0, maxFree = 0;
+        QueryVirtualMemoryStats(&freeVa, &maxFree);
+
+        Log("CRASH! exc=0x%08X addr=0x%08X (%s) tid=%u frame=%u mode=%u freeVA=%uMB maxContig=%uMB setNext=%ld smUaf=%ld pfEarly=%ld desyncs=%ld",
+            code, addr, loc, GetCurrentThreadId(), frame, mode,
+            (unsigned)(freeVa >> 20), (unsigned)(maxFree >> 20),
+            g_setNextSkips, g_smUafPrevented, g_pfEarlyExits, g_desyncCount);
+        if (ep && ep->ContextRecord) {
+            CONTEXT* c = ep->ContextRecord;
+            Log("CRASH REGS: EIP=0x%08X ESP=0x%08X EBP=0x%08X EAX=0x%08X EBX=0x%08X ECX=0x%08X EDX=0x%08X ESI=0x%08X EDI=0x%08X",
+                c->Eip, c->Esp, c->Ebp, c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi);
+        }
+        WriteMiniDumpSafe(ep, "crash");
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    LONG prevRet = EXCEPTION_CONTINUE_SEARCH;
+    __try {
+        if (g_prevExceptionFilter) {
+            prevRet = g_prevExceptionFilter(ep);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        prevRet = EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (prevRet == EXCEPTION_CONTINUE_EXECUTION) {
+        prevRet = EXCEPTION_CONTINUE_SEARCH;
+    }
+    return prevRet;
+}
+
+static bool SampleThreadEip(HANDLE hThread, DWORD* eipOut, DWORD* espOut, ULONGLONG* cpu100nsOut)
+{
+    FILETIME ftCreate, ftExit, ftKernel, ftUser;
+    if (cpu100nsOut) {
+        *cpu100nsOut = 0;
+        if (GetThreadTimes(hThread, &ftCreate, &ftExit, &ftKernel, &ftUser)) {
+            ULARGE_INTEGER k, u;
+            k.LowPart = ftKernel.dwLowDateTime; k.HighPart = ftKernel.dwHighDateTime;
+            u.LowPart = ftUser.dwLowDateTime;   u.HighPart = ftUser.dwHighDateTime;
+            *cpu100nsOut = k.QuadPart + u.QuadPart;
+        }
+    }
+    DWORD susp = SuspendThread(hThread);
+    if (susp == (DWORD)-1) return false;
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    BOOL ok = FALSE;
+    __try {
+        ok = GetThreadContext(hThread, &ctx);
+    } __finally {
+        ResumeThread(hThread);
+    }
+    if (!ok) return false;
+    if (eipOut) *eipOut = ctx.Eip;
+    if (espOut) *espOut = ctx.Esp;
+    return true;
+}
+
+static void QuerySystemMemStats(DWORD* memLoadPctOut, DWORD* availPageMbOut)
+{
+    MEMORYSTATUSEX ms;
+    memset(&ms, 0, sizeof(ms));
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        if (memLoadPctOut)  *memLoadPctOut  = ms.dwMemoryLoad;
+        if (availPageMbOut) *availPageMbOut = (DWORD)(ms.ullAvailPageFile >> 20);
+    } else {
+        if (memLoadPctOut)  *memLoadPctOut  = 0;
+        if (availPageMbOut) *availPageMbOut = 0;
+    }
+}
+
+static DWORD WINAPI WatchdogThread(LPVOID)
+{
+    HANDLE hMain = NULL;
+    DWORD hMainTid = 0;
+    DWORD lastVaTick = 0;
+    DWORD lastHangLogTick = 0;
+    bool vaWarn512 = false;
+    bool vaWarn256 = false;
+
+    for (;;) {
+        Sleep(2000);
+        DWORD now = GetTickCount();
+
+        // 1. 32-bit VA watermark check every 10s (with hysteresis reset)
+        if (g_cfgCrashDiag && (DWORD)(now - lastVaTick) >= 10000) {
+            lastVaTick = now;
+            SIZE_T freeVa = 0, maxFree = 0;
+            QueryVirtualMemoryStats(&freeVa, &maxFree);
+            DWORD memLoad = 0, availPageMb = 0;
+            if (freeVa < (512u * 1024u * 1024u)) {
+                QuerySystemMemStats(&memLoad, &availPageMb);
+            }
+            if (!vaWarn512 && freeVa < (512u * 1024u * 1024u)) {
+                vaWarn512 = true;
+                Log("VA-WARN: 32-bit free VA < 512MB (freeVA=%uMB maxContig=%uMB sysMem=%u%% availPage=%uMB frame=%u)",
+                    (unsigned)(freeVa >> 20), (unsigned)(maxFree >> 20),
+                    memLoad, availPageMb, GetCurrentGameFrame());
+            } else if (vaWarn512 && freeVa > (640u * 1024u * 1024u)) {
+                vaWarn512 = false;
+            }
+            if (!vaWarn256 && freeVa < (256u * 1024u * 1024u)) {
+                vaWarn256 = true;
+                Log("VA-CRIT: 32-bit free VA < 256MB (freeVA=%uMB maxContig=%uMB sysMem=%u%% availPage=%uMB frame=%u)",
+                    (unsigned)(freeVa >> 20), (unsigned)(maxFree >> 20),
+                    memLoad, availPageMb, GetCurrentGameFrame());
+            } else if (vaWarn256 && freeVa > (384u * 1024u * 1024u)) {
+                vaWarn256 = false;
+            }
+        }
+
+        // 2. Main-thread hang watchdog
+        DWORD curMainTid = g_mainThreadId;
+        if (g_cfgHangWatchdogSec > 0 && g_presentSeq > 10 && curMainTid != 0) {
+            if (hMain && (hMainTid != curMainTid || WaitForSingleObject(hMain, 0) == WAIT_OBJECT_0)) {
+                CloseHandle(hMain);
+                hMain = NULL;
+                hMainTid = 0;
+            }
+            if (!hMain) {
+                hMain = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                                   FALSE, curMainTid);
+                if (hMain) hMainTid = curMainTid;
+            }
+            DWORD stallMs = now - g_lastPresentTick;
+            if (hMain && stallMs >= (DWORD)g_cfgHangWatchdogSec * 1000 &&
+                (lastHangLogTick == 0 || (DWORD)(now - lastHangLogTick) >= 30000)) {
+                LONG seqBefore = g_presentSeq;
+                DWORD eip1 = 0, esp1 = 0, eip2 = 0, esp2 = 0;
+                ULONGLONG cpu1 = 0, cpu2 = 0;
+                bool ok1 = SampleThreadEip(hMain, &eip1, &esp1, &cpu1);
+                Sleep(2000);
+                if (g_presentSeq == seqBefore) {
+                    bool ok2 = SampleThreadEip(hMain, &eip2, &esp2, &cpu2);
+                    lastHangLogTick = GetTickCount();
+                    DWORD frame = 0, mode = 0;
+                    GetGameFrameAndMode(&frame, &mode);
+                    SIZE_T freeVa = 0, maxFree = 0;
+                    QueryVirtualMemoryStats(&freeVa, &maxFree);
+                    DWORD memLoad = 0, availPageMb = 0;
+                    QuerySystemMemStats(&memLoad, &availPageMb);
+                    char loc1[128] = "?", loc2[128] = "?";
+                    if (ok1) FormatAddrWithModule(eip1, loc1, sizeof(loc1));
+                    if (ok2) FormatAddrWithModule(eip2, loc2, sizeof(loc2));
+                    DWORD cpuDeltaMs = (ok1 && ok2 && cpu2 >= cpu1) ? (DWORD)((cpu2 - cpu1) / 10000ULL) : 0;
+                    LogHang("HANG? stall=%us frame=%u mode=%u cpuDelta2s=%ums eip1=%s esp1=0x%08X eip2=%s esp2=0x%08X freeVA=%uMB maxContig=%uMB sysMem=%u%% availPage=%uMB pfEarly=%ld smUaf=%ld",
+                            (unsigned)(stallMs / 1000), frame, mode, cpuDeltaMs,
+                            loc1, esp1, loc2, esp2,
+                            (unsigned)(freeVa >> 20), (unsigned)(maxFree >> 20),
+                            memLoad, availPageMb,
+                            g_pfEarlyExits, g_smUafPrevented);
+                    Log("HANG detected (%us, frame=%u, mode=%u, cpu2s=%ums): eip1=%s eip2=%s (see RA3Fix_hang.log)",
+                        (unsigned)(stallMs / 1000), frame, mode, cpuDeltaMs, loc1, loc2);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Feature 15: LanNicFix (ws2_32.dll IAT hook: gethostbyname + sendto)
+//   - Filters virtual NICs (WSL/Hyper-V/Tailscale/VMware/VPN/etc.) or pins
+//     explicit RA3Fix.ini LanBindIP= in gethostbyname(localHostname).
+//   - Rewrites UDP broadcasts sent to 255.255.255.255 to the bound/selected
+//     interface's subnet-directed broadcast so multi-NIC LAN discovery works
+//     without disabling virtual adapters.
+// ---------------------------------------------------------------------------
+typedef hostent* (WSAAPI *PFN_gethostbyname)(const char* name);
+typedef int      (WSAAPI *PFN_sendto)(SOCKET s, const char* buf, int len, int flags,
+                                      const struct sockaddr* to, int tolen);
+typedef int      (WSAAPI *PFN_gethostname)(char* name, int namelen);
+typedef int      (WSAAPI *PFN_getsockname)(SOCKET s, struct sockaddr* name, int* namelen);
+typedef ULONG    (WINAPI *PFN_GetAdaptersAddresses)(ULONG Family, ULONG Flags, PVOID Reserved,
+                                                    PIP_ADAPTER_ADDRESSES AdapterAddresses,
+                                                    PULONG SizePointer);
+
+static PFN_gethostbyname        g_origGetHostByName = NULL;
+static PFN_sendto               g_origSendto = NULL;
+static PFN_gethostname          g_pfnGethostname = NULL;
+static PFN_getsockname          g_pfnGetsockname = NULL;
+static PFN_GetAdaptersAddresses g_pfnGetAdaptersAddresses = NULL;
+
+static CRITICAL_SECTION g_lanLock;
+static DWORD g_lanBindIpNet = 0;
+
+struct LanAdapterInfo {
+    DWORD ipNet;
+    DWORD bcastNet;
+    UINT8 prefixLen;
+    int   score;
+    bool  isVirtual;
+    bool  hasGateway;
+    char  name[64];
+};
+
+static const int LAN_MAX_ADAPTERS = 32;
+static LanAdapterInfo g_lanAdapters[LAN_MAX_ADAPTERS];
+static int   g_lanAdapterCount = 0;
+static bool  g_lanCacheValid = false;
+static DWORD g_lanCacheTick = 0;
+static DWORD g_lanLastLoggedPrimaryIp = 0;
+static bool  g_lanWarnedMissingBindIp = false;
+static DWORD g_lanLastBcastLoggedIp = 0;
+static WORD  g_lanLastBcastLoggedPort = 0;
+
+static inline DWORD Swap32(DWORD v)
+{
+    return ((v & 0x000000FFu) << 24) |
+           ((v & 0x0000FF00u) << 8)  |
+           ((v & 0x00FF0000u) >> 8)  |
+           ((v & 0xFF000000u) >> 24);
+}
+
+static inline WORD Swap16(WORD v)
+{
+    return (WORD)((v << 8) | (v >> 8));
+}
+
+static void FmtIPv4(DWORD ipNet, char* out, size_t cap)
+{
+    const BYTE* b = (const BYTE*)&ipNet;
+    FmtBuf(out, cap, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+}
+
+static bool ParseIPv4Net(const char* s, DWORD* outNet)
+{
+    if (!s || !outNet) return false;
+    while (*s == ' ' || *s == '\t') s++;
+    if (!*s) return false;
+    BYTE oct[4];
+    for (int i = 0; i < 4; i++) {
+        if (*s < '0' || *s > '9') return false;
+        unsigned int val = 0;
+        int digits = 0;
+        while (*s >= '0' && *s <= '9') {
+            val = val * 10u + (unsigned int)(*s - '0');
+            if (val > 255u) return false;
+            s++;
+            digits++;
+        }
+        if (digits == 0) return false;
+        oct[i] = (BYTE)val;
+        if (i < 3) {
+            if (*s != '.') return false;
+            s++;
+        }
+    }
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s != '\0') return false;
+    DWORD net = (DWORD)oct[0] | ((DWORD)oct[1] << 8) | ((DWORD)oct[2] << 16) | ((DWORD)oct[3] << 24);
+    if (net == 0 || net == INADDR_BROADCAST) return false;
+    *outNet = net;
+    return true;
+}
+
+static bool WideContainsAsciiI(const wchar_t* hay, const char* needle)
+{
+    if (!hay || !needle || !*needle) return false;
+    for (; *hay; hay++) {
+        const wchar_t* h = hay;
+        const char* n = needle;
+        while (*h && *n) {
+            wchar_t hc = *h;
+            char nc = *n;
+            if (hc >= L'A' && hc <= L'Z') hc = (wchar_t)(hc - L'A' + L'a');
+            if (nc >= 'A' && nc <= 'Z') nc = (char)(nc - 'A' + 'a');
+            if (hc != (wchar_t)(unsigned char)nc) break;
+            h++;
+            n++;
+        }
+        if (*n == '\0') return true;
+    }
+    return false;
+}
+
+static bool IsVirtualAdapter(const IP_ADAPTER_ADDRESSES* aa, DWORD ipHost)
+{
+    if (!aa) return true;
+    if (aa->IfType == IF_TYPE_TUNNEL ||
+        aa->IfType == IF_TYPE_PROP_VIRTUAL ||
+        aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+        return true;
+    }
+    // 100.64.0.0/10 (CGNAT / Tailscale)
+    if ((ipHost & 0xFFC00000u) == 0x64400000u) return true;
+
+    static const char* const kVirtTokens[] = {
+        "vEthernet", "Hyper-V", "WSL", "VMware", "VirtualBox", "Host-Only",
+        "Tailscale", "WireGuard", "ZeroTier", "TAP-", "Wintun", "Radmin",
+        "Hamachi", "Clash", "Mihomo", "Sing-box", "Npcap", "Bluetooth",
+        "Loopback", "Pseudo", "Virtual", "VPN", "Tunnel", "OpenVPN"
+    };
+    for (size_t i = 0; i < sizeof(kVirtTokens) / sizeof(kVirtTokens[0]); i++) {
+        if (WideContainsAsciiI(aa->FriendlyName, kVirtTokens[i]) ||
+            WideContainsAsciiI(aa->Description, kVirtTokens[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void RefreshLanAdaptersLocked()
+{
+    DWORD now = GetTickCount();
+    if (g_lanCacheValid && (DWORD)(now - g_lanCacheTick) < 5000u) return;
+
+    if (!g_pfnGetAdaptersAddresses) {
+        HMODULE hIp = GetModuleHandleA("iphlpapi.dll");
+        if (!hIp) hIp = LoadLibraryA("iphlpapi.dll");
+        if (hIp) {
+            g_pfnGetAdaptersAddresses = (PFN_GetAdaptersAddresses)GetProcAddress(hIp, "GetAdaptersAddresses");
+        }
+        if (!g_pfnGetAdaptersAddresses) return;
+    }
+
+    ULONG bufLen = 16384;
+    IP_ADAPTER_ADDRESSES* addrs = NULL;
+    ULONG ret = ERROR_BUFFER_OVERFLOW;
+    const ULONG flags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS |
+                        GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (bufLen > 1024u * 1024u) break;
+        addrs = (IP_ADAPTER_ADDRESSES*)HeapAlloc(GetProcessHeap(), 0, bufLen);
+        if (!addrs) break;
+        ret = g_pfnGetAdaptersAddresses(AF_INET, flags, NULL, addrs, &bufLen);
+        if (ret == ERROR_SUCCESS) break;
+        HeapFree(GetProcessHeap(), 0, addrs);
+        addrs = NULL;
+        if (ret != ERROR_BUFFER_OVERFLOW) break;
+    }
+    if (ret != ERROR_SUCCESS || !addrs) return;
+
+    int count = 0;
+    for (IP_ADAPTER_ADDRESSES* aa = addrs; aa && count < LAN_MAX_ADAPTERS; aa = aa->Next) {
+        if (aa->OperStatus != IfOperStatusUp) continue;
+        if (aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+
+        bool hasGw = (aa->FirstGatewayAddress != NULL);
+        for (IP_ADAPTER_UNICAST_ADDRESS* ua = aa->FirstUnicastAddress;
+             ua && count < LAN_MAX_ADAPTERS; ua = ua->Next) {
+            if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+            DWORD ipNet = ((const sockaddr_in*)ua->Address.lpSockaddr)->sin_addr.s_addr;
+            DWORD ipHost = Swap32(ipNet);
+            if (ipHost == 0 || (ipHost >> 24) == 127u) continue;
+
+            UINT8 prefix = ua->OnLinkPrefixLength;
+            DWORD bcastNet = 0;
+            if (prefix >= 1 && prefix <= 30) {
+                DWORD maskHost = 0xFFFFFFFFu << (32u - prefix);
+                bcastNet = Swap32(ipHost | ~maskHost);
+            }
+
+            bool isVirt = IsVirtualAdapter(aa, ipHost);
+            int score = 0;
+            if (hasGw) score += 100;
+            if (aa->IfType == IF_TYPE_ETHERNET_CSMACD) score += 40;
+            else if (aa->IfType == IF_TYPE_IEEE80211) score += 30;
+            // RFC1918 private LAN ranges
+            if ((ipHost & 0xFFFF0000u) == 0xC0A80000u ||
+                (ipHost & 0xFF000000u) == 0x0A000000u ||
+                (ipHost & 0xFFF00000u) == 0xAC100000u) {
+                score += 20;
+            }
+            // APIPA 169.254.0.0/16
+            if ((ipHost & 0xFFFF0000u) == 0xA9FE0000u) score -= 300;
+            if (isVirt) score -= 200;
+            if (g_lanBindIpNet != 0 && ipNet == g_lanBindIpNet) score += 1000;
+
+            LanAdapterInfo& info = g_lanAdapters[count++];
+            info.ipNet = ipNet;
+            info.bcastNet = bcastNet;
+            info.prefixLen = prefix;
+            info.score = score;
+            info.isVirtual = isVirt;
+            info.hasGateway = hasGw;
+            info.name[0] = '\0';
+            if (aa->FriendlyName) {
+                WideCharToMultiByte(CP_ACP, 0, aa->FriendlyName, -1, info.name, sizeof(info.name), NULL, NULL);
+                info.name[sizeof(info.name) - 1] = '\0';
+            }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, addrs);
+
+    // Insertion sort descending by score
+    for (int i = 1; i < count; i++) {
+        LanAdapterInfo key = g_lanAdapters[i];
+        int j = i - 1;
+        while (j >= 0 && g_lanAdapters[j].score < key.score) {
+            g_lanAdapters[j + 1] = g_lanAdapters[j];
+            j--;
+        }
+        g_lanAdapters[j + 1] = key;
+    }
+
+    g_lanAdapterCount = count;
+    g_lanCacheValid = true;
+    g_lanCacheTick = now;
+
+    DWORD primaryIp = (count > 0) ? g_lanAdapters[0].ipNet : 0;
+    if (primaryIp != g_lanLastLoggedPrimaryIp) {
+        g_lanLastLoggedPrimaryIp = primaryIp;
+        if (count == 0) {
+            Log("LanNicFix: no active non-loopback IPv4 adapters found");
+        } else {
+            char ipStr[32], bcStr[32];
+            FmtIPv4(g_lanAdapters[0].ipNet, ipStr, sizeof(ipStr));
+            FmtIPv4(g_lanAdapters[0].bcastNet, bcStr, sizeof(bcStr));
+            Log("LanNicFix: %d UP IPv4 adapters; primary=%s/%u bcast=%s (score=%d virt=%d gw=%d name='%s' filterVirt=%d)",
+                count, ipStr, (unsigned)g_lanAdapters[0].prefixLen, bcStr,
+                g_lanAdapters[0].score, g_lanAdapters[0].isVirtual ? 1 : 0,
+                g_lanAdapters[0].hasGateway ? 1 : 0, g_lanAdapters[0].name, g_cfgLanFilterVirtual);
+            for (int i = 1; i < count && i < 8; i++) {
+                FmtIPv4(g_lanAdapters[i].ipNet, ipStr, sizeof(ipStr));
+                Log("LanNicFix:   alt[%d]=%s/%u (score=%d virt=%d gw=%d name='%s')",
+                    i, ipStr, (unsigned)g_lanAdapters[i].prefixLen,
+                    g_lanAdapters[i].score, g_lanAdapters[i].isVirtual ? 1 : 0,
+                    g_lanAdapters[i].hasGateway ? 1 : 0, g_lanAdapters[i].name);
+            }
+        }
+    }
+}
+
+static __declspec(thread) hostent g_tlsHostent;
+static __declspec(thread) char    g_tlsHostName[256];
+static __declspec(thread) char*   g_tlsAliases[1];
+static __declspec(thread) char*   g_tlsAddrList[LAN_MAX_ADAPTERS + 1];
+static __declspec(thread) DWORD   g_tlsAddrs[LAN_MAX_ADAPTERS];
+
+static hostent* WSAAPI HookedGetHostByName(const char* name)
+{
+    bool isLocal = (name == NULL || name[0] == '\0');
+    char localHost[256] = {0};
+    if (!isLocal && g_pfnGethostname) {
+        if (g_pfnGethostname(localHost, (int)sizeof(localHost) - 1) == 0) {
+            localHost[sizeof(localHost) - 1] = '\0';
+            if (lstrcmpiA(name, localHost) == 0) {
+                isLocal = true;
+            }
+        }
+    }
+    if (!isLocal) {
+        return g_origGetHostByName ? g_origGetHostByName(name) : NULL;
+    }
+
+    DWORD selIps[LAN_MAX_ADAPTERS];
+    int selCount = 0;
+
+    EnterCriticalSection(&g_lanLock);
+    RefreshLanAdaptersLocked();
+    if (g_lanBindIpNet != 0) {
+        bool foundBind = false;
+        for (int i = 0; i < g_lanAdapterCount; i++) {
+            if (g_lanAdapters[i].ipNet == g_lanBindIpNet) {
+                selIps[selCount++] = g_lanAdapters[i].ipNet;
+                foundBind = true;
+                break;
+            }
+        }
+        if (!foundBind && !g_lanWarnedMissingBindIp) {
+            g_lanWarnedMissingBindIp = true;
+            Log("LanNicFix: LanBindIP='%s' not found on any UP adapter, falling back to auto", g_cfgLanBindIP);
+        }
+    }
+    if (selCount == 0 && g_cfgLanFilterVirtual) {
+        for (int i = 0; i < g_lanAdapterCount && selCount < LAN_MAX_ADAPTERS; i++) {
+            if (!g_lanAdapters[i].isVirtual) {
+                selIps[selCount++] = g_lanAdapters[i].ipNet;
+            }
+        }
+    }
+    if (selCount == 0) {
+        for (int i = 0; i < g_lanAdapterCount && selCount < LAN_MAX_ADAPTERS; i++) {
+            selIps[selCount++] = g_lanAdapters[i].ipNet;
+        }
+    }
+    LeaveCriticalSection(&g_lanLock);
+
+    if (selCount == 0) {
+        return g_origGetHostByName ? g_origGetHostByName(name) : NULL;
+    }
+
+    if (name && name[0]) {
+        FmtBuf(g_tlsHostName, sizeof(g_tlsHostName), "%s", name);
+    } else if (localHost[0]) {
+        FmtBuf(g_tlsHostName, sizeof(g_tlsHostName), "%s", localHost);
+    } else {
+        FmtBuf(g_tlsHostName, sizeof(g_tlsHostName), "localhost");
+    }
+    g_tlsAliases[0] = NULL;
+    for (int i = 0; i < selCount; i++) {
+        g_tlsAddrs[i] = selIps[i];
+        g_tlsAddrList[i] = (char*)&g_tlsAddrs[i];
+    }
+    g_tlsAddrList[selCount] = NULL;
+
+    g_tlsHostent.h_name = g_tlsHostName;
+    g_tlsHostent.h_aliases = g_tlsAliases;
+    g_tlsHostent.h_addrtype = AF_INET;
+    g_tlsHostent.h_length = 4;
+    g_tlsHostent.h_addr_list = g_tlsAddrList;
+    return &g_tlsHostent;
+}
+
+static int WSAAPI HookedSendto(SOCKET s, const char* buf, int len, int flags,
+                               const struct sockaddr* to, int tolen)
+{
+    if (!g_origSendto) return SOCKET_ERROR;
+    if (!to || tolen < (int)sizeof(sockaddr_in) || to->sa_family != AF_INET) {
+        return g_origSendto(s, buf, len, flags, to, tolen);
+    }
+    const sockaddr_in* sin = (const sockaddr_in*)to;
+    if (sin->sin_addr.s_addr != INADDR_BROADCAST) {
+        return g_origSendto(s, buf, len, flags, to, tolen);
+    }
+
+    DWORD boundIpNet = 0;
+    if (g_pfnGetsockname) {
+        sockaddr_in localAddr;
+        int localLen = sizeof(localAddr);
+        memset(&localAddr, 0, sizeof(localAddr));
+        if (g_pfnGetsockname(s, (sockaddr*)&localAddr, &localLen) == 0 &&
+            localAddr.sin_family == AF_INET) {
+            DWORD ip = localAddr.sin_addr.s_addr;
+            if (ip != 0 && (Swap32(ip) >> 24) != 127u) {
+                boundIpNet = ip;
+            }
+        }
+    }
+
+    DWORD bcastNet = 0;
+    EnterCriticalSection(&g_lanLock);
+    RefreshLanAdaptersLocked();
+    if (boundIpNet != 0) {
+        for (int i = 0; i < g_lanAdapterCount; i++) {
+            if (g_lanAdapters[i].ipNet == boundIpNet) {
+                bcastNet = g_lanAdapters[i].bcastNet;
+                break;
+            }
+        }
+    }
+    if (bcastNet == 0 && g_lanBindIpNet != 0) {
+        for (int i = 0; i < g_lanAdapterCount; i++) {
+            if (g_lanAdapters[i].ipNet == g_lanBindIpNet) {
+                bcastNet = g_lanAdapters[i].bcastNet;
+                break;
+            }
+        }
+    }
+    if (bcastNet == 0 && g_lanAdapterCount > 0) {
+        bcastNet = g_lanAdapters[0].bcastNet;
+    }
+    LeaveCriticalSection(&g_lanLock);
+
+    if (bcastNet != 0 && bcastNet != INADDR_BROADCAST) {
+        sockaddr_in dst = *sin;
+        dst.sin_addr.s_addr = bcastNet;
+        int r = g_origSendto(s, buf, len, flags, (const sockaddr*)&dst, (int)sizeof(dst));
+        if (r != SOCKET_ERROR) {
+            WORD port = Swap16(sin->sin_port);
+            if (bcastNet != g_lanLastBcastLoggedIp || port != g_lanLastBcastLoggedPort) {
+                g_lanLastBcastLoggedIp = bcastNet;
+                g_lanLastBcastLoggedPort = port;
+                char bcStr[32];
+                FmtIPv4(bcastNet, bcStr, sizeof(bcStr));
+                Log("LanNicFix: redirected UDP broadcast 255.255.255.255:%u -> %s:%u",
+                    (unsigned)port, bcStr, (unsigned)port);
+            }
+            return r;
+        }
+    }
+    return g_origSendto(s, buf, len, flags, to, tolen);
+}
+
+static void InstallLanNicFix(BYTE* base)
+{
+    if (!base) return;
+    if (g_cfgLanBindIP[0]) {
+        if (ParseIPv4Net(g_cfgLanBindIP, &g_lanBindIpNet)) {
+            Log("LanNicFix: LanBindIP configured = %s", g_cfgLanBindIP);
+        } else {
+            Log("LanNicFix: invalid LanBindIP='%s', ignoring", g_cfgLanBindIP);
+            g_lanBindIpNet = 0;
+        }
+    }
+
+    HMODULE hWs2 = GetModuleHandleA("ws2_32.dll");
+    if (!hWs2) hWs2 = LoadLibraryA("ws2_32.dll");
+    if (!hWs2) {
+        Log("Feature15 SKIP: ws2_32.dll not loaded");
+        return;
+    }
+    g_pfnGethostname = (PFN_gethostname)GetProcAddress(hWs2, "gethostname");
+    g_pfnGetsockname = (PFN_getsockname)GetProcAddress(hWs2, "getsockname");
+
+    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return;
+
+    bool hookedGethost = false;
+    bool hookedSendto = false;
+    IMAGE_IMPORT_DESCRIPTOR* imp = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress);
+    for (; imp->Name; imp++) {
+        const char* dll = (const char*)(base + imp->Name);
+        if (lstrcmpiA(dll, "ws2_32.dll") != 0) continue;
+
+        IMAGE_THUNK_DATA* oft = imp->OriginalFirstThunk
+            ? (IMAGE_THUNK_DATA*)(base + imp->OriginalFirstThunk) : NULL;
+        IMAGE_THUNK_DATA* ft = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
+        for (DWORD i = 0; ft[i].u1.Function; i++) {
+            bool matchGethost = false;
+            bool matchSendto = false;
+            if (oft) {
+                if (oft[i].u1.Ordinal & IMAGE_ORDINAL_FLAG) {
+                    WORD ord = (WORD)IMAGE_ORDINAL(oft[i].u1.Ordinal);
+                    if (ord == 52) matchGethost = true;
+                    else if (ord == 20) matchSendto = true;
+                } else {
+                    const char* fname = (const char*)(base + oft[i].u1.AddressOfData + 2);
+                    if (lstrcmpA(fname, "gethostbyname") == 0) matchGethost = true;
+                    else if (lstrcmpA(fname, "sendto") == 0) matchSendto = true;
+                }
+            }
+            if (matchGethost && !hookedGethost) {
+                DWORD oldProt;
+                if (VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), PAGE_READWRITE, &oldProt)) {
+                    g_origGetHostByName = (PFN_gethostbyname)ft[i].u1.Function;
+                    InterlockedExchange((volatile LONG*)&ft[i].u1.Function, (LONG)(DWORD)&HookedGetHostByName);
+                    VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), oldProt, &oldProt);
+                    hookedGethost = true;
+                }
+            } else if (matchSendto && !hookedSendto) {
+                DWORD oldProt;
+                if (VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), PAGE_READWRITE, &oldProt)) {
+                    g_origSendto = (PFN_sendto)ft[i].u1.Function;
+                    InterlockedExchange((volatile LONG*)&ft[i].u1.Function, (LONG)(DWORD)&HookedSendto);
+                    VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), oldProt, &oldProt);
+                    hookedSendto = true;
+                }
+            }
+        }
+    }
+
+    EnterCriticalSection(&g_lanLock);
+    RefreshLanAdaptersLocked();
+    LeaveCriticalSection(&g_lanLock);
+
+    Log("Feature15 installed: LanNicFix (gethostbyname=%d sendto=%d filterVirt=%d bindIP='%s')",
+        hookedGethost ? 1 : 0, hookedSendto ? 1 : 0, g_cfgLanFilterVirtual, g_cfgLanBindIP);
+}
+
+// ---------------------------------------------------------------------------
+// Feature 16: ActivePairOpt (BroadPhase Table #2 @ BP+0xAE10)
+//   Replaces the tiny 0x493 (1,171)-bucket linked-list ActivePairTable with:
+//     - 65,536-bucket (2^16) avalanche hash index for O(1) Remove/Insert
+//     - Cache-line-packed (64B) dense node array (MEM_RESERVE 262,144 slots
+//       committed on demand so base pointer NEVER moves during re-entrancy)
+//     - Parallel L1-resident uint8_t states[] for 4-wide (0x02020202) skipping
+//       of ignored (state==2) pairs in ProcessCollisions (0x009980E0) without
+//       dereferencing nodes[i], bodyA, or bodyB.
+//     - Re-entrant Remove during OnCollide uses tombstone + post-loop compact.
+//   Verified all 6 functions touching BP+0xAE10:
+//     - UpdateDirty       @ RVA 0x598010 (6B)
+//     - ProcessCollisions @ RVA 0x5980E0 (5B)
+//     - Remove            @ RVA 0x5982B0 (5B)
+//     - Insert            @ RVA 0x5985E0 (10B)
+//     - Clear             @ RVA 0x597D60 (7B)
+//     - Destroy           @ RVA 0x598330 (5B)
+// ---------------------------------------------------------------------------
+static const DWORD ACT_EXT_MAGIC0    = 0x52413352u; // odd sentinel (never aligned heap ptr)
+static const DWORD ACT_EXT_MAGIC2    = 0xA55A3352u; // second odd sentinel
+static const DWORD ACT_ORIG_BUCKETS  = 0x493u;      // 1,171 original inline buckets
+static const DWORD ACT_BUCKET_COUNT  = 1u << 16;    // 65,536 buckets
+static const DWORD ACT_BUCKET_MASK   = (1u << 16) - 1u;
+static const DWORD ACT_NONE          = 0xFFFFFFFFu;
+static const DWORD ACT_MAX_NODES     = 262144u;     // 16 MB reserved (64B * 262144)
+static const DWORD ACT_COMMIT_CHUNK  = 4096u;       // 256 KB per commit chunk
+static volatile LONG g_actAllocFailed = 0;
+static volatile LONG g_actFullWarned  = 0;
+
+struct ActivePairNode {
+    void* bodyA;        // +0x00
+    void* bodyB;        // +0x04
+    DWORD idA;          // +0x08
+    DWORD idB;          // +0x0C
+    DWORD state;        // +0x10 (0=dirty, 1=collide, 2=ignore)
+    float pos[3];       // +0x14
+    float normal[3];    // +0x20
+    // --- end of 0x2C (44B) game pair payload ---
+    DWORD prevInHash;   // +0x2C (ACT_NONE if bucket head)
+    DWORD nextInHash;   // +0x30 (ACT_NONE if tail)
+    DWORD hashBucket;   // +0x34 (0..65535)
+    DWORD _pad[2];      // +0x38..0x3F (total = 64 bytes)
+};
+
+struct ActivePairState {
+    ActivePairNode* nodes;
+    BYTE*           states;
+    DWORD           count;
+    DWORD           capacity;
+    DWORD           tombstones;
+    bool            iterating;
+    DWORD           buckets[ACT_BUCKET_COUNT];
+};
+
+typedef void* (__fastcall *PFN_VGetObj)(void* obj, void* edx);
+typedef BYTE  (__fastcall *PFN_VCheckCollide)(void* obj, void* edx, void* other, float* pos, float* normal);
+typedef void  (__fastcall *PFN_VOnCollide)(void* obj, void* edx, void* other, float* pos, float* normal);
+
+static __forceinline DWORD ActPairHash(DWORD id1, DWORD id2)
+{
+    DWORD h = (id1 * 0x9E3779B1u) ^ (id2 * 0x85EBCA77u);
+    h ^= h >> 16;
+    h *= 0x21F0AAADu;
+    h ^= h >> 15;
+    return h & ACT_BUCKET_MASK;
+}
+
+static __forceinline bool ActEnsureCapacity(ActivePairState* st, DWORD need)
+{
+    if (need <= st->capacity) return true;
+    if (need > ACT_MAX_NODES) {
+        if (InterlockedCompareExchange(&g_actFullWarned, 1, 0) == 0)
+            Log("Feature16 WARN: ActivePairOpt reached ACT_MAX_NODES (%u)", ACT_MAX_NODES);
+        return false;
+    }
+    DWORD newCap = st->capacity + ACT_COMMIT_CHUNK;
+    while (newCap < need) newCap += ACT_COMMIT_CHUNK;
+    if (newCap > ACT_MAX_NODES) newCap = ACT_MAX_NODES;
+    SIZE_T commitBytes = (SIZE_T)(newCap - st->capacity) * sizeof(ActivePairNode);
+    if (!VirtualAlloc(st->nodes + st->capacity, commitBytes, MEM_COMMIT, PAGE_READWRITE))
+        return false;
+    st->capacity = newCap;
+    return true;
+}
+
+static __forceinline void ActUnlinkHash(ActivePairState* st, DWORD idx)
+{
+    ActivePairNode* n = &st->nodes[idx];
+    DWORD prev = n->prevInHash;
+    DWORD next = n->nextInHash;
+    if (prev == ACT_NONE) {
+        st->buckets[n->hashBucket] = next;
+    } else {
+        st->nodes[prev].nextInHash = next;
+    }
+    if (next != ACT_NONE) {
+        st->nodes[next].prevInHash = prev;
+    }
+    n->prevInHash = ACT_NONE;
+    n->nextInHash = ACT_NONE;
+}
+
+static __forceinline void ActSwapRemoveAt(ActivePairState* st, DWORD idx)
+{
+    DWORD last = st->count - 1u;
+    if (idx != last) {
+        st->nodes[idx] = st->nodes[last];
+        st->states[idx] = st->states[last];
+        if (st->states[idx] != 3u) {
+            ActivePairNode* moved = &st->nodes[idx];
+            DWORD prev = moved->prevInHash;
+            DWORD next = moved->nextInHash;
+            if (prev == ACT_NONE) {
+                st->buckets[moved->hashBucket] = idx;
+            } else {
+                st->nodes[prev].nextInHash = idx;
+            }
+            if (next != ACT_NONE) {
+                st->nodes[next].prevInHash = idx;
+            }
+        }
+    }
+    st->count = last;
+}
+
+static void ActCompactTombstones(ActivePairState* st)
+{
+    DWORD i = 0;
+    while (i < st->count) {
+        if (st->states[i] == 3u) {
+            while (st->count > i && st->states[st->count - 1u] == 3u) {
+                st->count--;
+            }
+            if (i < st->count) {
+                ActSwapRemoveAt(st, i);
+                i++;
+            }
+        } else {
+            i++;
+        }
+    }
+    st->tombstones = 0;
+}
+
+static ActivePairState* ActCreateStateAndMigrate(void* tbl)
+{
+    ActivePairState* st = (ActivePairState*)VirtualAlloc(
+        NULL, sizeof(ActivePairState), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!st) return NULL;
+    ActivePairNode* nodes = (ActivePairNode*)VirtualAlloc(
+        NULL, (SIZE_T)ACT_MAX_NODES * sizeof(ActivePairNode), MEM_RESERVE, PAGE_READWRITE);
+    BYTE* states = (BYTE*)VirtualAlloc(
+        NULL, ACT_MAX_NODES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!nodes || !states || !VirtualAlloc(nodes, (SIZE_T)ACT_COMMIT_CHUNK * sizeof(ActivePairNode), MEM_COMMIT, PAGE_READWRITE)) {
+        if (nodes) VirtualFree(nodes, 0, MEM_RELEASE);
+        if (states) VirtualFree(states, 0, MEM_RELEASE);
+        VirtualFree(st, 0, MEM_RELEASE);
+        return NULL;
+    }
+    st->nodes = nodes;
+    st->states = states;
+    st->count = 0;
+    st->capacity = ACT_COMMIT_CHUNK;
+    st->tombstones = 0;
+    st->iterating = false;
+    memset(st->buckets, 0xFF, sizeof(st->buckets));
+
+    PFN_EngineFree fnFree = (PFN_EngineFree)0x00416830;
+    void** orig = (void**)tbl;
+    for (DWORD b = 0; b < ACT_ORIG_BUCKETS; b++) {
+        BYTE* cur = (BYTE*)orig[b];
+        if (!cur) continue;
+        orig[b] = NULL;
+        while (cur) {
+            BYTE* nxt = *(BYTE**)(cur + 0x30);
+            if (ActEnsureCapacity(st, st->count + 1u)) {
+                DWORD idx = st->count++;
+                ActivePairNode* dst = &st->nodes[idx];
+                memcpy(dst, cur, 0x2C);
+                DWORD h = ActPairHash(dst->idA, dst->idB);
+                DWORD oldHead = st->buckets[h];
+                dst->prevInHash = ACT_NONE;
+                dst->nextInHash = oldHead;
+                dst->hashBucket = h;
+                if (oldHead != ACT_NONE) st->nodes[oldHead].prevInHash = idx;
+                st->buckets[h] = idx;
+                st->states[idx] = (dst->state <= 2u) ? (BYTE)dst->state : 0u;
+            }
+            fnFree(cur);
+            cur = nxt;
+        }
+    }
+    void** freelistPtr = (void**)((BYTE*)tbl + 0x124C);
+    BYTE* fl = (BYTE*)(*freelistPtr);
+    while (fl) {
+        BYTE* nxt = *(BYTE**)(fl + 0x30);
+        fnFree(fl);
+        fl = nxt;
+    }
+    *freelistPtr = NULL;
+    *(DWORD*)((BYTE*)tbl + 0x1250) = 0;
+    *(DWORD*)((BYTE*)tbl + 0x1254) = 0;
+
+    DWORD* hdr = (DWORD*)tbl;
+    hdr[0] = ACT_EXT_MAGIC0;
+    hdr[1] = (DWORD)st;
+    hdr[2] = ACT_EXT_MAGIC2;
+    return st;
+}
+
+static void* __fastcall ActPairInsert(void* tbl, void* /*edx*/, const void* pairData)
+{
+    DWORD* hdr = (DWORD*)tbl;
+    ActivePairState* st = NULL;
+    if (hdr[0] == ACT_EXT_MAGIC0 && hdr[2] == ACT_EXT_MAGIC2) {
+        st = (ActivePairState*)hdr[1];
+    } else if (hdr[0] != ACT_EXT_MAGIC0) {
+        st = ActCreateStateAndMigrate(tbl);
+        if (!st && InterlockedCompareExchange(&g_actAllocFailed, 1, 0) == 0) {
+            Log("Feature16 WARN: VirtualAlloc failed for ActivePairOpt; using legacy 0x493 table");
+        }
+    }
+
+    if (st) {
+        if (!ActEnsureCapacity(st, st->count + 1u)) return NULL;
+        DWORD idx = st->count++;
+        ActivePairNode* dst = &st->nodes[idx];
+        memcpy(dst, pairData, 0x2C);
+        DWORD h = ActPairHash(dst->idA, dst->idB);
+        DWORD oldHead = st->buckets[h];
+        dst->prevInHash = ACT_NONE;
+        dst->nextInHash = oldHead;
+        dst->hashBucket = h;
+        if (oldHead != ACT_NONE) st->nodes[oldHead].prevInHash = idx;
+        st->buckets[h] = idx;
+        st->states[idx] = (dst->state <= 2u) ? (BYTE)dst->state : 0u;
+        return dst;
+    }
+
+    // Legacy 0x493 fallback
+    void** freelistPtr = (void**)((BYTE*)tbl + 0x124C);
+    BYTE* node = (BYTE*)(*freelistPtr);
+    if (node) {
+        *freelistPtr = *(void**)(node + 0x30);
+    } else {
+        node = (BYTE*)((PFN_EngineAlloc)0x004169A0)(0x34);
+        if (!node) return NULL;
+    }
+    memcpy(node, pairData, 0x2C);
+    DWORD id1 = *(DWORD*)(node + 8);
+    DWORD id2 = *(DWORD*)(node + 12);
+    DWORD h = ((id1 << 16) + id2) % ACT_ORIG_BUCKETS;
+    void** bucketSlot = &((void**)tbl)[h];
+    BYTE* oldH = (BYTE*)(*bucketSlot);
+    *(void***)(node + 0x2C) = bucketSlot;
+    *(BYTE**)(node + 0x30) = oldH;
+    if (oldH) *(void***)(oldH + 0x2C) = (void**)(node + 0x30);
+    *bucketSlot = node;
+    return node;
+}
+
+static void __fastcall ActPairRemove(void* tbl, void* /*edx*/, const void* pairKey)
+{
+    DWORD id1 = *((const DWORD*)pairKey + 2);
+    DWORD id2 = *((const DWORD*)pairKey + 3);
+    DWORD* hdr = (DWORD*)tbl;
+    if (hdr[0] == ACT_EXT_MAGIC0 && hdr[2] == ACT_EXT_MAGIC2) {
+        ActivePairState* st = (ActivePairState*)hdr[1];
+        DWORD h = ActPairHash(id1, id2);
+        DWORD idx = st->buckets[h];
+        while (idx != ACT_NONE) {
+            ActivePairNode* n = &st->nodes[idx];
+            if (n->idA == id1 && n->idB == id2) {
+                ActUnlinkHash(st, idx);
+                if (st->iterating) {
+                    st->states[idx] = 3u;
+                    st->tombstones++;
+                } else {
+                    ActSwapRemoveAt(st, idx);
+                }
+                return;
+            }
+            idx = n->nextInHash;
+        }
+        return;
+    }
+
+    // Legacy 0x493 fallback
+    DWORD h = ((id1 << 16) + id2) % ACT_ORIG_BUCKETS;
+    BYTE* node = (BYTE*)((void**)tbl)[h];
+    while (node) {
+        if (*(DWORD*)(node + 8) == id1 && *(DWORD*)(node + 12) == id2) {
+            BYTE** curNodePtr = (BYTE**)((BYTE*)tbl + 0x1254);
+            if (*curNodePtr == node) *curNodePtr = *(BYTE**)(node + 0x30);
+            BYTE* nxt = *(BYTE**)(node + 0x30);
+            void** prevLink = *(void***)(node + 0x2C);
+            if (nxt) *(void***)(nxt + 0x2C) = prevLink;
+            *prevLink = nxt;
+            *(void**)(node + 0x2C) = NULL;
+            void** freelistPtr = (void**)((BYTE*)tbl + 0x124C);
+            *(void**)(node + 0x30) = *freelistPtr;
+            *freelistPtr = node;
+            return;
+        }
+        node = *(BYTE**)(node + 0x30);
+    }
+}
+
+static void __stdcall ActPairUpdateDirtyImpl(void* bp)
+{
+    BYTE* tbl = (BYTE*)bp + 0xAE10;
+    DWORD* hdr = (DWORD*)tbl;
+    if (hdr[0] == ACT_EXT_MAGIC0 && hdr[2] == ACT_EXT_MAGIC2) {
+        ActivePairState* st = (ActivePairState*)hdr[1];
+        if (st->tombstones > 0 && !st->iterating) {
+            ActCompactTombstones(st);
+        }
+        ActivePairNode* nodes = st->nodes;
+        BYTE* states = st->states;
+        DWORD i = 0;
+        while (i < st->count) {
+            if (i + 4u < st->count) {
+                _mm_prefetch((const char*)nodes[i + 4u].bodyA, _MM_HINT_T0);
+                _mm_prefetch((const char*)nodes[i + 4u].bodyB, _MM_HINT_T0);
+            }
+            if (states[i] == 3u) { i++; continue; }
+            DWORD* bA = (DWORD*)nodes[i].bodyA;
+            DWORD* bB = (DWORD*)nodes[i].bodyB;
+            if (bA[5] == 0 && bB[5] == 0) {
+                i++;
+                continue;
+            }
+            if (bA[1] == 0 || bB[1] == 0) {
+                ActUnlinkHash(st, i);
+                if (st->iterating) {
+                    states[i] = 3u;
+                    st->tombstones++;
+                    i++;
+                } else {
+                    ActSwapRemoveAt(st, i);
+                }
+                continue;
+            }
+            nodes[i].state = 0;
+            states[i] = 0;
+            i++;
+        }
+        return;
+    }
+
+    // Legacy 0x493 fallback
+    DWORD* curBucket = (DWORD*)((BYTE*)bp + 0xC060);
+    BYTE** curNode   = (BYTE**)((BYTE*)bp + 0xC064);
+    void** freelist  = (void**)((BYTE*)bp + 0xC05C);
+    void** buckets   = (void**)tbl;
+    *curBucket = 0;
+    *curNode = (BYTE*)buckets[0];
+    for (;;) {
+        while (!*curNode) {
+            DWORD b = *curBucket + 1u;
+            if (b == ACT_ORIG_BUCKETS) return;
+            *curBucket = b;
+            *curNode = (BYTE*)buckets[b];
+        }
+        BYTE* n = *curNode;
+        if (!n) return;
+        *curNode = *(BYTE**)(n + 0x30);
+        DWORD* bA = *(DWORD**)(n + 0);
+        DWORD* bB = *(DWORD**)(n + 4);
+        if (bA[5] == 0 && bB[5] == 0) continue;
+        if (bA[1] == 0 || bB[1] == 0) {
+            if (*curNode == n) *curNode = *(BYTE**)(n + 0x30);
+            BYTE* nxt = *(BYTE**)(n + 0x30);
+            void** prevLink = *(void***)(n + 0x2C);
+            if (nxt) *(void***)(nxt + 0x2C) = prevLink;
+            *prevLink = nxt;
+            *(void**)(n + 0x2C) = NULL;
+            *(void**)(n + 0x30) = *freelist;
+            *freelist = n;
+        } else {
+            *(DWORD*)(n + 0x10) = 0;
+        }
+    }
+}
+
+// Original 0x00998010 preserves ECX, and LTCG caller 0x00999012 -> 0x00999017
+// immediately calls 0x00998880 without reloading ECX!
+static __declspec(naked) void ActPairUpdateDirty()
+{
+    __asm {
+        push ecx
+        push ecx
+        call ActPairUpdateDirtyImpl
+        pop  ecx
+        ret
+    }
+}
+
+static void __fastcall ActPairProcessCollisions(void* bp, void* /*edx*/)
+{
+    BYTE* tbl = (BYTE*)bp + 0xAE10;
+    DWORD* hdr = (DWORD*)tbl;
+    if (hdr[0] == ACT_EXT_MAGIC0 && hdr[2] == ACT_EXT_MAGIC2) {
+        ActivePairState* st = (ActivePairState*)hdr[1];
+        bool prevIter = st->iterating;
+        st->iterating = true;
+
+        ActivePairNode* nodes = st->nodes;
+        BYTE* states = st->states;
+        DWORD i = 0;
+        while (i < st->count) {
+            while (i + 4u <= st->count && *(const DWORD*)(states + i) == 0x02020202u) {
+                i += 4u;
+            }
+            if (i >= st->count) break;
+            BYTE s = states[i];
+            if (s >= 2u) { i++; continue; }
+
+            ActivePairNode* n = &nodes[i];
+            DWORD* bA = (DWORD*)n->bodyA;
+            DWORD* bB = (DWORD*)n->bodyB;
+            void* objA = (void*)bA[1];
+            if (!objA) { i++; continue; }
+            void* objB = (void*)bB[1];
+            if (!objB) { i++; continue; }
+
+            if (s == 0u) {
+                DWORD* vtB = *(DWORD**)objB;
+                void* otherB = ((PFN_VGetObj)vtB[3])(objB, NULL);
+                DWORD* vtA = *(DWORD**)objA;
+                BYTE hit = ((PFN_VCheckCollide)vtA[8])(objA, NULL, otherB, n->pos, n->normal);
+                if (states[i] == 3u) { i++; continue; }
+                DWORD newSt = hit ? 1u : 2u;
+                n->state = newSt;
+                states[i] = (BYTE)newSt;
+                if (newSt == 2u) { i++; continue; }
+                bA = (DWORD*)n->bodyA;
+                bB = (DWORD*)n->bodyB;
+                objA = (void*)bA[1];
+                objB = (void*)bB[1];
+                if (!objA || !objB) { i++; continue; }
+            }
+
+            {
+                DWORD* vtB = *(DWORD**)objB;
+                void* otherB = ((PFN_VGetObj)vtB[3])(objB, NULL);
+                DWORD* vtA = *(DWORD**)objA;
+                ((PFN_VOnCollide)vtA[9])(objA, NULL, otherB, n->pos, n->normal);
+            }
+            if (states[i] == 3u) { i++; continue; }
+            bA = (DWORD*)n->bodyA;
+            bB = (DWORD*)n->bodyB;
+            objA = (void*)bA[1];
+            objB = (void*)bB[1];
+            if (!objA || !objB) { i++; continue; }
+            {
+                const float negZero = -0.0f;
+                float negNormal[3];
+                negNormal[0] = negZero - n->normal[0];
+                negNormal[1] = negZero - n->normal[1];
+                negNormal[2] = negZero - n->normal[2];
+                DWORD* vtA = *(DWORD**)objA;
+                void* otherA = ((PFN_VGetObj)vtA[3])(objA, NULL);
+                DWORD* vtB = *(DWORD**)objB;
+                ((PFN_VOnCollide)vtB[9])(objB, NULL, otherA, n->pos, negNormal);
+            }
+            i++;
+        }
+
+        st->iterating = prevIter;
+        if (!prevIter && st->tombstones > 0) {
+            ActCompactTombstones(st);
+        }
+        return;
+    }
+
+    // Legacy 0x493 fallback
+    DWORD* curBucket = (DWORD*)((BYTE*)bp + 0xC060);
+    BYTE** curNode   = (BYTE**)((BYTE*)bp + 0xC064);
+    void** buckets   = (void**)tbl;
+    *curBucket = 0;
+    *curNode = (BYTE*)buckets[0];
+    for (;;) {
+        while (!*curNode) {
+            DWORD b = *curBucket + 1u;
+            if (b == ACT_ORIG_BUCKETS) return;
+            *curBucket = b;
+            *curNode = (BYTE*)buckets[b];
+        }
+        BYTE* n = *curNode;
+        if (!n) return;
+        *curNode = *(BYTE**)(n + 0x30);
+        if (*(DWORD*)(n + 0x10) == 2u) continue;
+        DWORD* bA = *(DWORD**)(n + 0);
+        void* objA = (void*)bA[1];
+        if (!objA) continue;
+        DWORD* bB = *(DWORD**)(n + 4);
+        void* objB = (void*)bB[1];
+        if (!objB) continue;
+        float* pos = (float*)(n + 0x14);
+        float* nrm = (float*)(n + 0x20);
+        if (*(DWORD*)(n + 0x10) == 0u) {
+            void* otherB = ((PFN_VGetObj)(*(DWORD**)objB)[3])(objB, NULL);
+            BYTE hit = ((PFN_VCheckCollide)(*(DWORD**)objA)[8])(objA, NULL, otherB, pos, nrm);
+            DWORD newSt = hit ? 1u : 2u;
+            *(DWORD*)(n + 0x10) = newSt;
+            if (newSt == 2u) continue;
+            bA = *(DWORD**)(n + 0); bB = *(DWORD**)(n + 4);
+            objA = (void*)bA[1]; objB = (void*)bB[1];
+            if (!objA || !objB) continue;
+        }
+        {
+            void* otherB = ((PFN_VGetObj)(*(DWORD**)objB)[3])(objB, NULL);
+            ((PFN_VOnCollide)(*(DWORD**)objA)[9])(objA, NULL, otherB, pos, nrm);
+        }
+        bA = *(DWORD**)(n + 0); bB = *(DWORD**)(n + 4);
+        objA = (void*)bA[1]; objB = (void*)bB[1];
+        if (!objA || !objB) continue;
+        {
+            const float negZero = -0.0f;
+            float negNormal[3] = { negZero - nrm[0], negZero - nrm[1], negZero - nrm[2] };
+            void* otherA = ((PFN_VGetObj)(*(DWORD**)objA)[3])(objA, NULL);
+            ((PFN_VOnCollide)(*(DWORD**)objB)[9])(objB, NULL, otherA, pos, negNormal);
+        }
+    }
+}
+
+static void __fastcall ActPairClear(void* tbl, void* /*edx*/)
+{
+    DWORD* hdr = (DWORD*)tbl;
+    if (hdr[0] == ACT_EXT_MAGIC0 && hdr[2] == ACT_EXT_MAGIC2) {
+        ActivePairState* st = (ActivePairState*)hdr[1];
+        memset(st->buckets, 0xFF, sizeof(st->buckets));
+        st->count = 0;
+        st->tombstones = 0;
+        return;
+    }
+    void** buckets = (void**)tbl;
+    void** freelistPtr = (void**)((BYTE*)tbl + 0x124C);
+    for (DWORD i = 0; i < ACT_ORIG_BUCKETS; i++) {
+        BYTE* node = (BYTE*)buckets[i];
+        while (node) {
+            BYTE* nxt = *(BYTE**)(node + 0x30);
+            *(void**)(node + 0x2C) = NULL;
+            *(void**)(node + 0x30) = *freelistPtr;
+            *freelistPtr = node;
+            node = nxt;
+        }
+        buckets[i] = NULL;
+    }
+}
+
+static void __fastcall ActPairDestroy(void* tbl, void* /*edx*/)
+{
+    PFN_EngineFree fnFree = (PFN_EngineFree)0x00416830;
+    DWORD* hdr = (DWORD*)tbl;
+    if (hdr[0] == ACT_EXT_MAGIC0 && hdr[2] == ACT_EXT_MAGIC2) {
+        ActivePairState* st = (ActivePairState*)hdr[1];
+        if (st) {
+            if (st->nodes) VirtualFree(st->nodes, 0, MEM_RELEASE);
+            if (st->states) VirtualFree(st->states, 0, MEM_RELEASE);
+            VirtualFree(st, 0, MEM_RELEASE);
+        }
+        hdr[0] = 0;
+        hdr[1] = 0;
+        hdr[2] = 0;
+    } else {
+        void** buckets = (void**)tbl;
+        for (DWORD i = 0; i < ACT_ORIG_BUCKETS; i++) {
+            BYTE* node = (BYTE*)buckets[i];
+            while (node) {
+                BYTE* nxt = *(BYTE**)(node + 0x30);
+                fnFree(node);
+                node = nxt;
+            }
+            buckets[i] = NULL;
+        }
+    }
+    void** freelistPtr = (void**)((BYTE*)tbl + 0x124C);
+    BYTE* fl = (BYTE*)(*freelistPtr);
+    while (fl) {
+        BYTE* nxt = *(BYTE**)(fl + 0x30);
+        fnFree(fl);
+        fl = nxt;
+    }
+    *freelistPtr = NULL;
+}
+
+static void InstallActivePairOpt(BYTE* exe)
+{
+    const DWORD updateRva  = 0x598010;
+    const DWORD procRva    = 0x5980E0;
+    const DWORD removeRva  = 0x5982B0;
+    const DWORD insertRva  = 0x5985E0;
+    const DWORD clearRva   = 0x597D60;
+    const DWORD destroyRva = 0x598330;
+
+    static const BYTE expUpdate[12]  = { 0x8B, 0x81, 0x10, 0xAE, 0x00, 0x00, 0x56, 0x33, 0xF6, 0x57, 0x89, 0xB1 };
+    static const BYTE expProc[12]    = { 0x83, 0xEC, 0x0C, 0x53, 0x55, 0x8B, 0xE9, 0x8B, 0x85, 0x10, 0xAE, 0x00 };
+    static const BYTE expRemove[12]  = { 0x8B, 0x44, 0x24, 0x04, 0x53, 0x56, 0x8B, 0x70, 0x08, 0x57, 0x8B, 0x78 };
+    static const BYTE expInsert[12]  = { 0x53, 0x55, 0x8B, 0xE9, 0x8B, 0x9D, 0x4C, 0x12, 0x00, 0x00, 0x85, 0xDB };
+    static const BYTE expClear[12]   = { 0x56, 0x57, 0x33, 0xF6, 0x8B, 0x04, 0xB1, 0x85, 0xC0, 0x74, 0x1D, 0xEB };
+    static const BYTE expDestroy[12] = { 0x53, 0x56, 0x57, 0x8B, 0xD9, 0x33, 0xFF, 0x8B, 0x04, 0xBB, 0x85, 0xC0 };
+
+    if (!RangeReadable((DWORD)(exe + updateRva), 12)  || memcmp(exe + updateRva, expUpdate, 12) != 0 ||
+        !RangeReadable((DWORD)(exe + procRva), 12)    || memcmp(exe + procRva, expProc, 12) != 0 ||
+        !RangeReadable((DWORD)(exe + removeRva), 12)  || memcmp(exe + removeRva, expRemove, 12) != 0 ||
+        !RangeReadable((DWORD)(exe + insertRva), 12)  || memcmp(exe + insertRva, expInsert, 12) != 0 ||
+        !RangeReadable((DWORD)(exe + clearRva), 12)   || memcmp(exe + clearRva, expClear, 12) != 0 ||
+        !RangeReadable((DWORD)(exe + destroyRva), 12) || memcmp(exe + destroyRva, expDestroy, 12) != 0) {
+        Log("Feature16 SKIP: ActivePairOpt bytes mismatch");
+        return;
+    }
+
+    // Install consumers/destructors first, then Insert (which stamps ext magic)
+    if (InstallRawJmp(exe + destroyRva, (void*)&ActPairDestroy,           5) &&
+        InstallRawJmp(exe + clearRva,   (void*)&ActPairClear,             7) &&
+        InstallRawJmp(exe + removeRva,  (void*)&ActPairRemove,            5) &&
+        InstallRawJmp(exe + updateRva,  (void*)&ActPairUpdateDirty,       6) &&
+        InstallRawJmp(exe + procRva,    (void*)&ActPairProcessCollisions, 5) &&
+        InstallRawJmp(exe + insertRva,  (void*)&ActPairInsert,           10)) {
+        Log("Feature16 installed: ActivePairOpt (65536-bucket + 64B dense array + L1 states) @ %p/%p/%p/%p",
+            exe + updateRva, exe + procRva, exe + removeRva, exe + insertRva);
+    } else {
+        Log("Feature16 install FAILED");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Installer thread (runs outside loader lock)
+// ---------------------------------------------------------------------------
+static bool IsTargetGameExe()
+{
+    char exePath[MAX_PATH] = {0};
+    GetModuleFileNameA(NULL, exePath, MAX_PATH);
+    const char* name = exePath;
+    for (const char* p = exePath; *p; p++) {
+        if (*p == '\\' || *p == '/') name = p + 1;
+    }
+    return (lstrcmpiA(name, "ra3_1.12.game") == 0);
+}
+
+static DWORD WINAPI InstallerThread(LPVOID)
+{
+    Sleep(300);
+
+    if (!IsTargetGameExe()) {
+        Log("RA3Fix v3.4: non-target host process, skipping game patches.");
+        return 0;
+    }
+
+    if (g_cfgBindCCD0) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        if (si.dwNumberOfProcessors >= 24) {
+            BOOL ok = SetProcessAffinityMask(GetCurrentProcess(), (DWORD_PTR)0xFFFF);
+            Log("Auto BindCCD0 (0xFFFF, cpus=%u) ok=%d", si.dwNumberOfProcessors, ok ? 1 : 0);
+        }
+    }
+    if (g_cfgHighPrio) {
+        BOOL ok = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+        Log("Auto HighPriority ok=%d", ok ? 1 : 0);
+    }
+
+    BYTE* exe = (BYTE*)GetModuleHandleA(NULL);
+
+    // Fix 1: AptTarget::SetNext
+    const DWORD setNextRva = 0x201620;
+    static const BYTE expSetNext[7] = { 0x53, 0x8B, 0xD9, 0x57, 0x8B, 0x7B, 0x14 };
+    if (!RangeReadable((DWORD)(exe + setNextRva), 16) ||
+        memcmp(exe + setNextRva, expSetNext, sizeof(expSetNext)) != 0) {
+        Log("Fix1 SKIP: SetNext bytes mismatch at %p", exe + setNextRva);
+    } else if (InstallInlineHook(exe + setNextRva, (void*)&HookedSetNext,
+                                 7, (void**)&g_origSetNext)) {
+        Log("Fix1 installed: SetNext guard @ %p (tramp %p)", exe + setNextRva, g_origSetNext);
+    } else {
+        Log("Fix1 install FAILED @ %p", exe + setNextRva);
+    }
+
+    // Fix 2: MSVCR80!exit / _exit / abort
+    PatchExitIat();
+
+    // Fix 3: StateMachine UAF guard
+    if (g_cfgEnableSMFix) {
+        InstallStateMachineFix(exe);
+    }
+
+    // Feature 5: PresentWrap frame-time telemetry (also hosts LuaBench, AptCli, PfOverlapOpt frame bump, CrashDiag stack guarantee & HangWatchdog heartbeat)
+    if (g_cfgPerfLog || g_cfgLuaBench || g_cfgAptCli || g_cfgPfOverlapOpt || g_cfgCrashDiag || g_cfgHangWatchdogSec > 0) {
+        InstallPresentTelemetry(exe);
+    }
+
+    // Feature 6: Lua VM capture & stress-test runner
+    if (g_cfgLuaBench) {
+        InstallLuaBenchHooks(exe);
+    }
+
+    // Feature 7: APT command logger
+    if (g_cfgAptLog) {
+        InstallAptLogHook(exe);
+    }
+
+    // Feature 8: PathfindOpt lockstep-safe early-exit
+    if (g_cfgPathfindOpt) {
+        InstallPathfindOpt(exe);
+    }
+
+    // Feature 11: HashLookupOpt bit-exact fastmod (replaces div edi @ 0x00504E10)
+    if (g_cfgHashOpt) {
+        InstallHashLookupOpt(exe);
+    }
+
+    // Feature 12: SapPairOpt 262144-bucket SAP LargePairTable replacement
+    if (g_cfgSapPairOpt) {
+        InstallSapPairOpt(exe);
+    }
+
+    // Feature 13: AllocBinOpt O(1) bounded PPMalloc large-bin link & scan
+    if (g_cfgAllocBinOpt) {
+        InstallAllocBinOpt(exe);
+    }
+
+    // Feature 14: PathfindOverlapOpt CheckGoalOverlap memoization + skip-dup-lookup
+    if (g_cfgPfOverlapOpt) {
+        InstallPathfindOverlapOpt(exe);
+    }
+
+    // Feature 15: LanNicFix (ws2_32 IAT gethostbyname + sendto multi-NIC fix)
+    if (g_cfgLanNicFix) {
+        InstallLanNicFix(exe);
+    }
+
+    // Feature 16: ActivePairOpt (BroadPhase Table #2 65536-bucket + dense array + L1 states)
+    if (g_cfgActivePairOpt) {
+        InstallActivePairOpt(exe);
+    }
+
+    // Feature 9: DesyncLog multiplayer CRC mismatch forensics + CRC ring buffer
+    if (g_cfgDesyncLog) {
+        InstallDesyncLogHook(exe);
+    }
+
+    // Feature 10: CrashDiag + MiniDump + 32-bit VA watermark + HangWatchdog
+    if (g_cfgCrashDiag) {
+        ULONG guar = 65536;
+        SetThreadStackGuarantee(&guar);
+        PreloadDbgHelp();
+        g_prevExceptionFilter = SetUnhandledExceptionFilter(CrashExceptionFilter);
+        SIZE_T freeVa = 0, maxFree = 0;
+        QueryVirtualMemoryStats(&freeVa, &maxFree);
+        Log("Feature10 installed: CrashDiag (freeVA=%uMB maxContig=%uMB watchdog=%ds)",
+            (unsigned)(freeVa >> 20), (unsigned)(maxFree >> 20), g_cfgHangWatchdogSec);
+    }
+    if (g_cfgCrashDiag || g_cfgHangWatchdogSec > 0) {
+        HANDLE wd = CreateThread(NULL, 0, WatchdogThread, NULL, 0, NULL);
+        if (wd) CloseHandle(wd);
+    }
+
+    Log("RA3Fix v4.0 ready. exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d lanfix=%d actpair=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
+        exe, g_cfgChainDXVK, g_cfgBindCCD0, g_cfgHighPrio,
+        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgLanNicFix, g_cfgActivePairOpt, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
+        g_cfgPerfLog, g_cfgLuaBench, g_cfgAptLog, g_cfgAptCli);
+    return 0;
+}
+
+extern "C" void* WINAPI Direct3DCreate9(unsigned int sdkVersion)
+{
+    return g_realCreate9 ? g_realCreate9(sdkVersion) : NULL;
+}
+
+extern "C" HRESULT WINAPI Direct3DCreate9Ex(unsigned int sdkVersion, void** out)
+{
+    return g_realCreate9Ex ? g_realCreate9Ex(sdkVersion, out) : E_NOTIMPL;
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
+{
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_self = hModule;
+        DisableThreadLibraryCalls(hModule);
+        InitDllDir(hModule);
+        LoadConfig();
+
+        InitializeCriticalSection(&g_smLock);
+        InitializeCriticalSection(&g_lanLock);
+
+        bool loadedDxvk = false;
+        if (g_cfgChainDXVK) {
+            char dxvkPath[MAX_PATH];
+            FmtBuf(dxvkPath, sizeof(dxvkPath), "%sd3d9_dxvk.dll", g_dllDir);
+            if (GetFileAttributesA(dxvkPath) != INVALID_FILE_ATTRIBUTES) {
+                g_realD3D9 = LoadLibraryA(dxvkPath);
+                loadedDxvk = (g_realD3D9 != NULL);
+            }
+        }
+        if (!g_realD3D9) {
+            wchar_t sysDir[MAX_PATH + 32];
+            UINT len = GetSystemDirectoryW(sysDir, MAX_PATH);
+            if (len == 0 || len >= MAX_PATH) return FALSE;
+            lstrcatW(sysDir, L"\\d3d9.dll");
+            g_realD3D9 = LoadLibraryW(sysDir);
+        }
+        if (!g_realD3D9) return FALSE;
+        g_realCreate9 = (PFN_Direct3DCreate9)GetProcAddress(g_realD3D9, "Direct3DCreate9");
+        g_realCreate9Ex = (PFN_Direct3DCreate9Ex)GetProcAddress(g_realD3D9, "Direct3DCreate9Ex");
+        if (!g_realCreate9) return FALSE;
+
+        Log("RA3Fix v3.4 loaded, backend=%s (%p)", loadedDxvk ? "DXVK" : "System32", g_realD3D9);
+
+        HANDLE th = CreateThread(NULL, 0, InstallerThread, NULL, 0, NULL);
+        if (th) CloseHandle(th);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        // Intentionally do NOT delete g_smLock while inline hooks remain active
+        // so late shutdown calls cannot enter a deleted CRITICAL_SECTION.
+    }
+    return TRUE;
+}

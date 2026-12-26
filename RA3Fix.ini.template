@@ -1,0 +1,47 @@
+[RA3Fix]
+; 1 = chain <dll_dir>\d3d9_dxvk.dll if present, 0 = System32 d3d9.dll
+ChainDXVK=1
+; 1 = bind process to CCD0 (0xFFFF) on >=24-thread CPUs (7945HX)
+BindCCD0=1
+; 1 = elevate process priority to HIGH_PRIORITY_CLASS
+HighPriority=1
+; 1 = install StateMachine UAF guard at 0x00609990 & 0x00609B79 (1.12.3444.25830)
+; NOTE: In multiplayer, all peers should use the same EnableSMFix setting.
+EnableSMFix=1
+; 1 = install lockstep-safe PathfindOpt early-exit at 0x0068ED00 (sub_68E960)
+; NOTE: In multiplayer, keep EnableSMFix, PathfindOpt, and DesyncLog identical across all peers.
+PathfindOpt=1
+; 1 = bit-exact fastmod in HashLookup (0x00504E10)
+HashOpt=1
+; 1 = 262144-bucket SAP LargePairTable replacement (eliminates 0x00997C40 bottleneck)
+SapPairOpt=1
+; 1 = O(1) bounded PPMalloc large-bin link & scan (eliminates 4K LinkChunk freeze)
+AllocBinOpt=1
+; 1 = CheckGoalOverlap memoization (12 mutators) + skip-dup-lookup
+PfOverlapOpt=1
+; 1 = LAN multi-NIC fix (filters virtual NICs & directs 255.255.255.255 broadcasts to target subnet)
+LanNicFix=1
+; 1 = hide virtual NICs (WSL/Hyper-V/Tailscale/VMware/VPN) when a physical LAN NIC exists
+LanFilterVirtual=1
+; Optional: pin a specific local IPv4 for LAN (e.g. 192.168.31.145 or 100.x.x.x); empty = auto
+LanBindIP=
+; 1 = enable engine verifyClientCRC (0x00CE2F5A) + per-frame CRC ring buffer (0x00626782) + DesyncLog (0x00604498)
+DesyncLog=1
+; 1 = install CrashDiag (MiniDumpWriteDump + register/VA forensics + VA watermark)
+CrashDiag=1
+; Main-thread Present stall threshold in seconds for HangWatchdog (0 = disabled)
+HangWatchdogSec=20
+; 1 = hook engine PresentWrap (0x009C6480) and write 5s rolling stats to RA3Fix_perf.csv
+PerfLog=0
+; 1 = install Lua VM capture (0x0040ACA0) + logic-thread script runner (0x0040A3D0) [blocked in MP]
+LuaBench=0
+; Polling interval (ms) for RA3Bench_cmd.lua / RA3Bench_loop.lua
+LuaBenchIntervalMs=1000
+; 1 = also run RA3Bench_loop.lua every LuaBenchIntervalMs while file exists
+LuaBenchLoop=0
+; 1 = log AptRouter R1/R2 UI commands to RA3Fix.log; 2 = also log R3 queries
+AptLog=0
+; 1 = poll RA3Apt_cmd.txt on main thread for CLI UI automation [blocked in active MP match]
+AptCli=0
+; 1 = ActivePairOpt (BroadPhase Table #2 65536-bucket + dense array + L1 states)
+ActivePairOpt=1

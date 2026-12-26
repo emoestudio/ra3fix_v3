@@ -1,0 +1,22 @@
+# Build outputs & archives
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.zip
+d3d9.dll
+build_out.txt
+
+# Temp screenshots, logs & audit scratch
+*.png
+*.jpg
+*.jpeg
+*.log
+*.csv
+*.dmp
+TEST_APPS/
+TEST_RESULTS/
+TEST_SCRIPTS/
+__pycache__/
+*.pyc

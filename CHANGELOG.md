@@ -1,0 +1,36 @@
+# RA3Fix Changelog
+
+Target: Command & Conquer: Red Alert 3 v1.12 (`RA3_1.12.game`) + Corona Mod 3.259 (`EnhancerCorona.dll`).
+
+## v4.0 (2026-12-26) — Phase 2: BroadPhase Table #2 (`ActivePairOpt`)
+- **Feature 16 (`ActivePairOpt=1`)**: Replaced BroadPhase Table #2 (`ActivePairTable` @ `BP+0xAE10`, 1,171-bucket linked list consuming 22%–25% CPU at 4K UltraHigh) with:
+  - 65,536-bucket avalanche hash (`ACT_EXT_MAGIC0=0x52413352u`, `ACT_EXT_MAGIC2=0xA55A3352u`).
+  - 64-byte cache-line-packed `ActivePairNode` dense array (`VirtualAlloc` 16 MB reserve, 4,096-node incremental commit).
+  - Parallel L1-resident `BYTE states[262144]` with 4-wide (`0x02020202u`) skip for ignored pairs (`state == 2`).
+  - O(1) doubly-linked hash unlink + dense swap-remove (or tombstone `state=3` during `iterating` + post-loop compaction).
+  - Bit-exact IEEE-754 normal negation (`-0.0f - normal[k]`, `subss` matching `[0x00BE91A8]`).
+  - `__declspec(naked) ActPairUpdateDirty` thunk preserving `ECX` for MSVC LTCG caller `0x00999012 -> 0x00999017 (0x00998880)`.
+- **Hooked RVAs (all 6 Table #2 entry points)**: `0x598010` (`UpdateDirty`, 6B), `0x5980E0` (`ProcessCollisions`, 5B), `0x5982B0` (`Remove`, 5B), `0x5985E0` (`Insert`, 10B, patched last), `0x597D60` (`Clear`, 7B), `0x598330` (`Destroy`, 5B).
+- **4K UltraHigh A/B on TS-ASTATION (3840x2160, RTX 3070)**:
+  - `A_slava` (225u): `15.6–18.9` -> **`24.7–26.2 FPS` (+45%)**, 1% low `8.4–8.7` -> **`19.9–20.8` (+138%)**, Table #2 CPU `14.8%` -> **`0.0%`**.
+  - `B_sukhoi_airfield` (404u): `16.8–18.7` -> **`20.5–21.6 FPS` (+20%)**, 1% low `8.1–12.3` -> **`17.5–17.7` (+65%)**, GPU `29%` -> **`42%`**, Table #2 CPU `19.2%` -> **`0.0%`**.
+  - `C_shield_tower` (564u): `11.1–14.3` -> **`16.8–17.1 FPS` (+45%–51%)**, 1% low `3.9–8.1` -> **`12.7–13.1` (+60%–220%)**, GPU `26%` -> **`37%`**, Table #2 CPU `20.8%` -> **`0.0%`**.
+- **Audit**: Kimi k3.2 flash high (`job-20261226-015049-ee15e79dfc1cb4a695f610a507a89f8f`) — **`SIGN-OFF: PASS` (0 P0 / 0 P1)**, isolated rebuild `.text` SHA-256 bit-identical (`8215b30564a1fb7f...`).
+
+## v3.9 (2026-12-26) — Phase 3A: LAN Multi-NIC Discovery Fix (`LanNicFix`)
+- **Feature 15 (`LanNicFix=1`)**: Hooks `ws2_32!gethostbyname` and `ws2_32!sendto`:
+  - Ranks UP IPv4 adapters preferring physical NICs with default gateway over virtual/VPN/loopback adapters (`Tailscale`, `Npcap`, `VMware`, `Hyper-V`, `WSL`, etc.).
+  - Redirects `255.255.255.255` LAN discovery broadcasts to the selected physical NIC's subnet directed broadcast (e.g. `192.168.31.255`).
+  - Supports optional `LanBindIP=` override in `RA3Fix.ini`.
+- **Audit**: Kimi k3.2 flash high (`job-20261226-012008-000b7d9ce3925c892e4a83849a9731ae`) — **`SIGN-OFF: PASS` (0 P0 / 0 P1)**.
+- **Status**: Single-machine NIC selection verified on TS-ASTATION; dual-machine LAN broadcast/discovery closed-loop verification in progress.
+
+## v3.8 (2026-12-25) — Phase 1: Pathfinding Overlap Memoization (`PathfindOverlapOpt`)
+- **Feature 14A (`0x00693000`)**: Generation-counter memoization for `CheckGoalOverlap` with all 12 cell-list mutators hooked (`99.2%` hit rate in 564-unit combat).
+- **Feature 14B (`0x0068EC39`)**: Skip redundant duplicate lookup in `sub_68E960`.
+- **Audit**: Kimi k3.2 flash high — **`SIGN-OFF: PASS` (0 P0 / 0 P1)**.
+
+## v3.6–v3.7 — Phase 1: BroadPhase Table #1 (`SapPairOpt`) & Allocator (`AllocBinOpt`)
+- **Feature 12 (`SapPairOpt`)**: 262,144-bucket hash replacement for BroadPhase Table #1 (`0x00997C20`/`00997C60`/`00997CD0`/`00998250`), eliminating the 84% CPU stall in 430+ unit battles.
+- **Feature 13 (`AllocBinOpt`)**: O(1) large-bin link + scan (`0x00A6CD00`/`0x00A6E52B`).
+- **Features 1–11**: DXVK chain-loading, 4K stability, CCD0 affinity, priority boost, shader/SM fix, pathfind/hash micro-opts, crash minidump + 20s watchdog, perf CSV logger, Lua bench bridge, Apt CLI bridge.

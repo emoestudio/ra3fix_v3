@@ -1,0 +1,21 @@
+# RA3Fix Architecture & Hook Map
+
+Proxy DLL: `d3d9.dll` (32-bit x86 MSVC `/O2 /MT /LD`, chain-loads `d3d9_dxvk.dll` or system `d3d9.dll`).
+Target binary: `RA3_1.12.game` (ImageBase `0x00400000`, 9,306,112 B, optional 4GB LAA patch at file offset `0x126`).
+
+## Feature & Hook Summary
+
+| Feature | Config Key | Target VAs (`RA3_1.12.game` / Win32) | Purpose |
+| :--- | :--- | :--- | :--- |
+| F1–F11 | Core / DXVK / Perf / Diag | D3D9 proxy + `RA3Fix_perf.csv` + `RA3Bench_cmd.lua` + `RA3Apt_cmd.txt` | 4K DXVK chain, crash minidump, 20s hang watchdog, telemetry, CLI Lua/Apt automation |
+| F12 `SapPairOpt` | `SapPairOpt=1` | `0x00997C20`, `0x00997C60`, `0x00997CD0`, `0x00998250` | BroadPhase Table #1 (`BP+0x18`) 262,144-bucket hash |
+| F13 `AllocBinOpt` | `AllocBinOpt=1` | `0x00A6CD00`, `0x00A6E52B` | Engine allocator O(1) large-bin link & scan |
+| F14A/B `PathfindOverlapOpt` | `PathfindOverlapOpt=1` | `0x00693000` (+ 12 mutators), `0x0068EC39` | `CheckGoalOverlap` generation-counter cache + skip dup lookup |
+| F15 `LanNicFix` | `LanNicFix=1` | `ws2_32!gethostbyname`, `ws2_32!sendto` | Physical NIC ranking & directed subnet broadcast for LAN discovery |
+| F16 `ActivePairOpt` | `ActivePairOpt=1` | `0x00998010` (naked `ECX` thunk), `0x009980E0`, `0x009982B0`, `0x009985E0`, `0x00997D60`, `0x00998330` | BroadPhase Table #2 (`BP+0xAE10`) 65,536-bucket + 64B dense array + L1 `states[]` |
+
+## Safety & Audit Invariants
+1. Every inline code hook verifies 12 expected bytes and `RangeReadable` before patching.
+2. 5-byte JMPs at 8-byte-aligned entries use atomic `lock cmpxchg8b` (`AtomicWriteJmp`).
+3. Multi-hook data-structure migrations always patch the sole writer (`Insert`) **last**, with full legacy fallback in all consumers.
+4. Every major DLL change is audited by Kimi k3.2 flash high (`dsh-deepseek-flash`, `office/kimi-code/k3.2-flash`, `reasoning_effort: high`) to **0 P0 / 0 P1** and live A/B verified at 4K UltraHigh on `TS-ASTATION`.
