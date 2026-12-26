@@ -72,9 +72,106 @@ static char g_cfgExtCheatMult[16] = "1.0";
 static char g_cfgExtAICheatMult[16] = "-1.0";
 static int g_cfgActivePairOpt = 1;
 static int g_cfgObjFilterOpt = 1;
+static int g_cfgAudioNullFix = 1;
 static int g_cfgDesyncLog = 1;
 static int g_cfgCrashDiag = 1;
 static int g_cfgHangWatchdogSec = 20;
+
+// ---------------------------------------------------------------------------
+// Multi-build address table: Retail/Origin (0x4A53BB67) & Steam (0x50185C01)
+// ---------------------------------------------------------------------------
+struct GameBuildAddrs {
+    const char* name;
+    DWORD timeDateStamp;
+    bool  isSteam;
+
+    // Data globals (VAs)
+    DWORD theGameLogicVA;
+    DWORD thePathfindMgrVA;
+    DWORD objFilterGforbVA;
+    DWORD theLanVA;
+    DWORD desyncFmtStrVA;
+
+    // Engine helper functions (VAs)
+    DWORD engineAllocVA;
+    DWORD engineFreeVA;
+    DWORD objGetTeamVA;
+    DWORD playerGetRelVA;
+    DWORD objFilterTestTplVA;
+
+    // Hook RVAs (relative to exe base)
+    DWORD setNextRva;
+    DWORD smDtorRva;
+    DWORD smSetStateRva;
+    DWORD presentWrapRva;
+    DWORD pfOptRva;
+    DWORD crcSampleRva;
+    DWORD desyncLogRva;
+    DWORD hashLookupRva;
+    DWORD sapFindRva;
+    DWORD sapInsertRva;
+    DWORD sapClearRva;
+    DWORD sapDestroyRva;
+    DWORD allocLinkRva;
+    DWORD allocScanRva;
+    DWORD pfAllocRva;
+    DWORD pfRemRva;
+    DWORD pfSetTypeRva;
+    DWORD pfUpdTypeRva;
+    DWORD pfClrTypeRva;
+    DWORD pfDirtyRva;
+    DWORD pfSubRbdRva;
+    DWORD pfDescRbdRva;
+    DWORD pfPostUpdRva;
+    DWORD pfResetRva;
+    DWORD pfInitRva;
+    DWORD pfTearRva;
+    DWORD pfChkRva;
+    DWORD pfDupRva;
+    DWORD actUpdateRva;
+    DWORD actProcRva;
+    DWORD actRemoveRva;
+    DWORD actInsertRva;
+    DWORD actClearRva;
+    DWORD actDestroyRva;
+    DWORD objKindOfRva;
+    DWORD objStatusRva;
+    DWORD objFilterRva;
+};
+
+static const GameBuildAddrs kRetailAddrs = {
+    "Retail-1.12", 0x4A53BB67u, false,
+    0x00CD8CE4u, 0x00CE3E30u, 0x00CDBCD4u, 0x00CE3A80u, 0x00C0D528u,
+    0x004169A0u, 0x00416830u, 0x006DE1E0u, 0x00849840u, 0x004DFF50u,
+    0x201620u, 0x209990u, 0x209B79u, 0x5C6480u,
+    0x28ED00u, 0x226782u, 0x204498u, 0x104E10u,
+    0x597C20u, 0x597C60u, 0x597CD0u, 0x598250u,
+    0x66CD00u, 0x66E52Bu,
+    0x293360u, 0x2982C0u, 0x288610u, 0x2A7900u, 0x294BD0u, 0x2A54A0u,
+    0x294DE0u, 0x298520u, 0x2A4430u, 0x2ADA80u, 0x2ADB10u, 0x294C80u,
+    0x293000u, 0x28EC39u,
+    0x598010u, 0x5980E0u, 0x5982B0u, 0x5985E0u, 0x597D60u, 0x598330u,
+    0x0DC740u, 0x0D9280u, 0x0E39C0u
+};
+
+static const GameBuildAddrs kSteamAddrs = {
+    "Steam-1.12", 0x50185C01u, true,
+    0x00CDDE84u, 0x00CE8FC0u, 0x00CE0E74u, 0x00CE8C10u, 0x00C149A8u,
+    0x00416970u, 0x00416A00u, 0x0071C720u, 0x00887870u, 0x00521950u,
+    0x240480u, 0x248880u, 0x248A69u, 0x0F33F0u,
+    0x2CD750u, 0x2656B2u, 0x243318u, 0x11F110u,
+    0x728EB0u, 0x728EF0u, 0x728F60u, 0x7294E0u,
+    0x6015D0u, 0x602DFBu,
+    0x2D1D30u, 0x2D6CA0u, 0x2C6FF0u, 0x2E6290u, 0x2D3560u, 0x2E3E30u,
+    0x2D3770u, 0x2D6F00u, 0x2E2DC0u, 0x2EC410u, 0x2EC4A0u, 0x2D3610u,
+    0x2D19D0u, 0x2CD689u,
+    0x7292A0u, 0x729370u, 0x729540u, 0x729870u, 0x728FF0u, 0x7295C0u,
+    0x11E0F0u, 0x11B060u, 0x1253F0u
+};
+
+static const GameBuildAddrs* g_addr = &kRetailAddrs;
+static DWORD g_desyncFmtStrVA = 0x00C0D528u;
+static volatile LONG g_audioNullPrevented = 0;
 
 static volatile LONG g_setNextSkips = 0;
 static volatile LONG g_smUafPrevented = 0;
@@ -142,6 +239,7 @@ static void LoadConfig()
     GetPrivateProfileStringA("RA3Fix", "ExtAICheatMultiplier", "-1.0", g_cfgExtAICheatMult, sizeof(g_cfgExtAICheatMult), ini);
     g_cfgActivePairOpt      = GetPrivateProfileIntA("RA3Fix", "ActivePairOpt", 1, ini);
     g_cfgObjFilterOpt       = GetPrivateProfileIntA("RA3Fix", "ObjFilterOpt", 1, ini);
+    g_cfgAudioNullFix       = GetPrivateProfileIntA("RA3Fix", "AudioNullFix", 1, ini);
     g_cfgDesyncLog          = GetPrivateProfileIntA("RA3Fix", "DesyncLog", 1, ini);
     g_cfgCrashDiag          = GetPrivateProfileIntA("RA3Fix", "CrashDiag", 1, ini);
     g_cfgHangWatchdogSec    = GetPrivateProfileIntA("RA3Fix", "HangWatchdogSec", 20, ini);
@@ -230,7 +328,7 @@ static void GetGameFrameAndMode(DWORD* frameOut, DWORD* modeOut)
 {
     DWORD frame = 0, mode = 0;
     __try {
-        DWORD gl = *(DWORD*)0x00CD8CE4;
+        DWORD gl = *(DWORD*)(g_addr->theGameLogicVA);
         if (gl && RangeReadable(gl, 0x14C)) {
             frame = *(DWORD*)(gl + 0x50);
             mode  = *(DWORD*)(gl + 0x148);
@@ -765,8 +863,8 @@ static void __declspec(naked) SmDetourSetState()
 
 static void InstallStateMachineFix(BYTE* exe)
 {
-    const DWORD dtorRva = 0x209990;
-    const DWORD ssRva   = 0x209B79;
+    const DWORD dtorRva = g_addr->smDtorRva;
+    const DWORD ssRva   = g_addr->smSetStateRva;
     static const BYTE expDtor[7] = { 0x53, 0x55, 0x8B, 0xD9, 0x8B, 0x4B, 0x04 };
     static const BYTE expSS[14]  = {
         0x8B, 0x4E, 0x04, 0x85, 0xC9, 0x74, 0x09,
@@ -1009,7 +1107,7 @@ static BYTE __fastcall HookedPresentWrap(void* self, void* /*edx*/, int arg)
 
 static void InstallPresentTelemetry(BYTE* exe)
 {
-    const DWORD presentRva = 0x5C6480;
+    const DWORD presentRva = g_addr->presentWrapRva;
     static const BYTE expPresent[5] = { 0x8B, 0x41, 0x0C, 0x8B, 0x08 };
     if (!RangeReadable((DWORD)(exe + presentRva), 16) ||
         memcmp(exe + presentRva, expPresent, sizeof(expPresent)) != 0) {
@@ -1406,10 +1504,11 @@ static void SanitizeJsonAscii(const char* src, char* dst, size_t dstCap)
 static bool WriteStatusJson(DWORD frame, DWORD mode, DWORD cmdSeq, const char* cmdResult, const char* cmdId)
 {
     DWORD theLan = 0, theNetwork = 0, theAptUI = 0;
-    __try { theLan     = *(DWORD*)0x00CE3A80; } __except (EXCEPTION_EXECUTE_HANDLER) { theLan = 0; }
-    __try { theNetwork = *(DWORD*)0x00CE3A8C; } __except (EXCEPTION_EXECUTE_HANDLER) { theNetwork = 0; }
-    __try { theAptUI   = *(DWORD*)0x00CEBD54; } __except (EXCEPTION_EXECUTE_HANDLER) { theAptUI = 0; }
-
+    __try { theLan = *(DWORD*)(g_addr->theLanVA); } __except (EXCEPTION_EXECUTE_HANDLER) { theLan = 0; }
+    if (!g_addr->isSteam) {
+        __try { theNetwork = *(DWORD*)0x00CE3A8C; } __except (EXCEPTION_EXECUTE_HANDLER) { theNetwork = 0; }
+        __try { theAptUI   = *(DWORD*)0x00CEBD54; } __except (EXCEPTION_EXECUTE_HANDLER) { theAptUI = 0; }
+    }
     HWND hwnd = GetGameMainHwnd();
     RECT rc = {0, 0, 0, 0};
     if (hwnd) GetClientRect(hwnd, &rc);
@@ -1524,8 +1623,10 @@ static void PublishStatusJson(DWORD frame, DWORD mode, DWORD now)
 static void HandleAptCliLanStatus(DWORD frame, DWORD mode)
 {
     DWORD theLan = 0, theNetwork = 0;
-    __try { theLan     = *(DWORD*)0x00CE3A80; } __except (EXCEPTION_EXECUTE_HANDLER) { theLan = 0; }
-    __try { theNetwork = *(DWORD*)0x00CE3A8C; } __except (EXCEPTION_EXECUTE_HANDLER) { theNetwork = 0; }
+    __try { theLan = *(DWORD*)(g_addr->theLanVA); } __except (EXCEPTION_EXECUTE_HANDLER) { theLan = 0; }
+    if (!g_addr->isSteam) {
+        __try { theNetwork = *(DWORD*)0x00CE3A8C; } __except (EXCEPTION_EXECUTE_HANDLER) { theNetwork = 0; }
+    }
     HWND hwnd = GetGameMainHwnd();
     RECT rc = {0, 0, 0, 0};
     if (hwnd) GetClientRect(hwnd, &rc);
@@ -1643,20 +1744,25 @@ static void PollAptCliFromPresent()
                     const char* arg = "";
                     char* sep = strchr(line, '|');
                     if (sep) { *sep = '\0'; arg = sep + 1; }
-                    DWORD aptObj = 0;
-                    __try { aptObj = *(DWORD*)0x00CEBD54; } __except (EXCEPTION_EXECUTE_HANDLER) { aptObj = 0; }
-                    if (aptObj) {
-                        __try {
-                            PFN_AptDispatch fn = (PFN_AptDispatch)0x008E6340;
-                            fn(cmd, arg);
-                            Log("AptCli: exec cmd='%s' arg='%s'", cmd, arg);
-                        } __except (EXCEPTION_EXECUTE_HANDLER) {
-                            g_aptBatchHadError = true;
-                            Log("AptCli: EXCEPTION 0x%08X on cmd='%s'", GetExceptionCode(), cmd);
-                        }
-                    } else {
+                    if (g_addr->isSteam) {
                         g_aptBatchHadError = true;
-                        Log("AptCli: SKIP (TheAptUI NULL) cmd='%s'", cmd);
+                        Log("AptCli: SKIP raw APT dispatch on Steam build (unmapped) cmd='%s'", cmd);
+                    } else {
+                        DWORD aptObj = 0;
+                        __try { aptObj = *(DWORD*)0x00CEBD54; } __except (EXCEPTION_EXECUTE_HANDLER) { aptObj = 0; }
+                        if (aptObj) {
+                            __try {
+                                PFN_AptDispatch fn = (PFN_AptDispatch)0x008E6340;
+                                fn(cmd, arg);
+                                Log("AptCli: exec cmd='%s' arg='%s'", cmd, arg);
+                            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                                g_aptBatchHadError = true;
+                                Log("AptCli: EXCEPTION 0x%08X on cmd='%s'", GetExceptionCode(), cmd);
+                            }
+                        } else {
+                            g_aptBatchHadError = true;
+                            Log("AptCli: SKIP (TheAptUI NULL) cmd='%s'", cmd);
+                        }
                     }
                     g_aptNextTick = now + 80;
                 }
@@ -1718,7 +1824,7 @@ static void __declspec(naked) PfEarlyExitDetour()
 
 static void InstallPathfindOpt(BYTE* exe)
 {
-    const DWORD pfRva = 0x28ED00;
+    const DWORD pfRva = g_addr->pfOptRva;
     static const BYTE expPf[17] = {
         0x39, 0x48, 0x08, 0x74, 0x08, 0x8B, 0x00, 0x85, 0xC0,
         0x75, 0xF5, 0xEB, 0x04, 0xC6, 0x42, 0x08, 0x01
@@ -1728,8 +1834,8 @@ static void InstallPathfindOpt(BYTE* exe)
         Log("Feature8 SKIP: PathfindOpt bytes mismatch at %p", exe + pfRva);
         return;
     }
-    g_pfContAddr     = (DWORD)(exe + 0x28ED11);
-    g_pfEarlyRetAddr = (DWORD)(exe + 0x28EE3F);
+    g_pfContAddr     = (DWORD)(exe + pfRva + 0x11);
+    g_pfEarlyRetAddr = (DWORD)(exe + pfRva + 0x13F);
     if (InstallRawJmp(exe + pfRva, (void*)&PfEarlyExitDetour, 17)) {
         Log("Feature8 installed: PathfindOpt 4x-unrolled early-exit @ %p (cont=%p, ret=%p)",
             exe + pfRva, (void*)g_pfContAddr, (void*)g_pfEarlyRetAddr);
@@ -1858,7 +1964,7 @@ static HashIter32* __fastcall FastHashFind(void* self, void* /*edx*/, HashIter32
 
 static void InstallHashLookupOpt(BYTE* exe)
 {
-    const DWORD hashRva = 0x104E10;
+    const DWORD hashRva = g_addr->hashLookupRva;
     static const BYTE expHash[16] = {
         0x8B, 0x44, 0x24, 0x08, 0x83, 0xEC, 0x08, 0x56,
         0x8B, 0x30, 0x33, 0xD2, 0x57, 0x8B, 0x79, 0x08
@@ -1938,7 +2044,7 @@ static void* __fastcall SapPairInsert(void* tbl, void* /*edx*/, const void* pair
     if (node) {
         *freelistPtr = *(void**)(node + 0x30);
     } else {
-        node = (BYTE*)((PFN_EngineAlloc)0x004169A0)(0x34);
+        node = (BYTE*)((PFN_EngineAlloc)(g_addr->engineAllocVA))(0x34);
         if (!node) return NULL;
     }
     memcpy(node, pairData, 0x2C);
@@ -2024,7 +2130,7 @@ static void __fastcall SapPairClear(void* tbl, void* /*edx*/)
 
 static void __fastcall SapPairDestroy(void* tbl, void* /*edx*/)
 {
-    PFN_EngineFree fnFree = (PFN_EngineFree)0x00416830;
+    PFN_EngineFree fnFree = (PFN_EngineFree)(g_addr->engineFreeVA);
     DWORD* hdr = (DWORD*)tbl;
     if (hdr[0] == SAP_EXT_MAGIC0 && hdr[2] == SAP_EXT_MAGIC2) {
         void** buckets = (void**)hdr[1];
@@ -2064,10 +2170,10 @@ static void __fastcall SapPairDestroy(void* tbl, void* /*edx*/)
 
 static void InstallSapPairOpt(BYTE* exe)
 {
-    const DWORD findRva    = 0x597C20;
-    const DWORD insertRva  = 0x597C60;
-    const DWORD clearRva   = 0x597CD0;
-    const DWORD destroyRva = 0x598250;
+    const DWORD findRva    = g_addr->sapFindRva;
+    const DWORD insertRva  = g_addr->sapInsertRva;
+    const DWORD clearRva   = g_addr->sapClearRva;
+    const DWORD destroyRva = g_addr->sapDestroyRva;
 
     static const BYTE expFind[16]    = { 0x8B, 0x44, 0x24, 0x04, 0x53, 0x56, 0x8B, 0x70, 0x08, 0x57, 0x8B, 0x78, 0x0C, 0x8B, 0xC6, 0xC1 };
     static const BYTE expInsert[16]  = { 0x53, 0x55, 0x8B, 0xE9, 0x8B, 0x9D, 0xEC, 0xAD, 0x00, 0x00, 0x85, 0xDB, 0x74, 0x0B, 0x8B, 0x43 };
@@ -2245,8 +2351,8 @@ static void __declspec(naked) MallocLargeBinScanDetour()
 
 static void InstallAllocBinOpt(BYTE* exe)
 {
-    const DWORD linkRva = 0x66CD00;
-    const DWORD scanRva = 0x66E52B;
+    const DWORD linkRva = g_addr->allocLinkRva;
+    const DWORD scanRva = g_addr->allocScanRva;
     static const BYTE expLink[16] = {
         0x80, 0x7C, 0x24, 0x0C, 0x00, 0x53, 0x55, 0x8B,
         0x6C, 0x24, 0x0C, 0x56, 0x57, 0x8B, 0xD9, 0x74
@@ -2260,8 +2366,8 @@ static void InstallAllocBinOpt(BYTE* exe)
         Log("Feature13 SKIP: AllocBinOpt bytes mismatch");
         return;
     }
-    g_mallocBinNextAddr = (DWORD)(exe + 0x66E570);
-    g_mallocBinHitAddr  = (DWORD)(exe + 0x66E8DB);
+    g_mallocBinNextAddr = (DWORD)(exe + scanRva + 0x45);
+    g_mallocBinHitAddr  = (DWORD)(exe + scanRva + 0x3B0);
     if (InstallRawJmp(exe + linkRva, (void*)&FastLinkChunk, 5) &&
         InstallRawJmp(exe + scanRva, (void*)&MallocLargeBinScanDetour, 5)) {
         Log("Feature13 installed: AllocBinOpt (O(1) large-bin link+scan) @ %p/%p",
@@ -2438,7 +2544,7 @@ static void __declspec(naked) HookedGridTeardown()
 static void __cdecl HookedCheckGoalOverlap(
     const DWORD* center, const DWORD* shape, DWORD angleBits, DWORD layer, PfOverlapCtx* ctx)
 {
-    const BYTE* pfMgr = *(const BYTE* const*)0x00CE3E30;
+    const BYTE* pfMgr = *(const BYTE* const*)(g_addr->thePathfindMgrVA);
     const BYTE* grid  = pfMgr ? *(const BYTE* const*)(pfMgr + 0x28) : NULL;
     if (!center || !shape || !ctx || !ctx->ownerObj || !grid || *(grid + 8) == 0) {
         g_origCheckGoalOverlap(center, shape, angleBits, layer, ctx);
@@ -2523,20 +2629,20 @@ static void __declspec(naked) PfSkipDupLookupDetour()
 
 static void InstallPathfindOverlapOpt(BYTE* exe)
 {
-    // 14A: Memoization on CheckGoalOverlap (RVA 0x293000) + ALL mutator invalidators
-    const DWORD allocRva   = 0x293360;
-    const DWORD remRva     = 0x2982C0;
-    const DWORD setTypeRva = 0x288610;
-    const DWORD updTypeRva = 0x2A7900;
-    const DWORD clrTypeRva = 0x294BD0;
-    const DWORD dirtyRva   = 0x2A54A0;
-    const DWORD subRbdRva  = 0x294DE0;
-    const DWORD descRbdRva = 0x298520;
-    const DWORD postUpdRva = 0x2A4430;
-    const DWORD resetRva   = 0x2ADA80;
-    const DWORD initRva    = 0x2ADB10;
-    const DWORD tearRva    = 0x294C80;
-    const DWORD chkRva     = 0x293000;
+    // 14A: Memoization on CheckGoalOverlap + ALL mutator invalidators
+    const DWORD allocRva   = g_addr->pfAllocRva;
+    const DWORD remRva     = g_addr->pfRemRva;
+    const DWORD setTypeRva = g_addr->pfSetTypeRva;
+    const DWORD updTypeRva = g_addr->pfUpdTypeRva;
+    const DWORD clrTypeRva = g_addr->pfClrTypeRva;
+    const DWORD dirtyRva   = g_addr->pfDirtyRva;
+    const DWORD subRbdRva  = g_addr->pfSubRbdRva;
+    const DWORD descRbdRva = g_addr->pfDescRbdRva;
+    const DWORD postUpdRva = g_addr->pfPostUpdRva;
+    const DWORD resetRva   = g_addr->pfResetRva;
+    const DWORD initRva    = g_addr->pfInitRva;
+    const DWORD tearRva    = g_addr->pfTearRva;
+    const DWORD chkRva     = g_addr->pfChkRva;
     static const BYTE expAlloc[7]   = { 0x55, 0x56, 0x8B, 0xF1, 0x8D, 0x6E, 0x10 };
     static const BYTE expRem[7]     = { 0x51, 0x53, 0x56, 0x8B, 0x74, 0x24, 0x10 };
     static const BYTE expSetType[5] = { 0x56, 0x8B, 0x31, 0x85, 0xF6 };
@@ -2549,7 +2655,8 @@ static void InstallPathfindOverlapOpt(BYTE* exe)
     static const BYTE expReset[6]   = { 0x53, 0x56, 0x8B, 0xF1, 0x8B, 0x0E };
     static const BYTE expInit[6]    = { 0x83, 0xEC, 0x1C, 0x53, 0x55, 0x56 };
     static const BYTE expTear[7]    = { 0x83, 0xEC, 0x08, 0x53, 0x57, 0x8B, 0xD9 };
-    static const BYTE expChk[5]     = { 0xA1, 0x30, 0x3E, 0xCE, 0x00 };
+    BYTE expChk[5] = { 0xA1, 0, 0, 0, 0 };
+    *(DWORD*)(expChk + 1) = g_addr->thePathfindMgrVA;
 
     bool ok14A = false;
     if (!RangeReadable((DWORD)(exe + allocRva),   16) || memcmp(exe + allocRva,   expAlloc,   7) != 0 ||
@@ -2589,16 +2696,16 @@ static void InstallPathfindOverlapOpt(BYTE* exe)
         }
     }
 
-    // 14B: Skip redundant double cell lookup in sub_68E960 (RVA 0x28EC39, 8B)
-    const DWORD dupRva = 0x28EC39;
+    // 14B: Skip redundant double cell lookup in sub_68E960 (8B)
+    const DWORD dupRva = g_addr->pfDupRva;
     static const BYTE expDup[8] = { 0x85, 0xC0, 0x0F, 0x84, 0xD0, 0x00, 0x00, 0x00 };
     bool ok14B = false;
     if (!RangeReadable((DWORD)(exe + dupRva), 16) || memcmp(exe + dupRva, expDup, 8) != 0) {
         Log("Feature14B SKIP: sub_68E960 dup-lookup bytes mismatch at %p", exe + dupRva);
     } else {
-        g_pfCellSlowAddr = (DWORD)(exe + 0x28EC41);
-        g_pfCellFastAddr = (DWORD)(exe + 0x28ECE8);
-        g_pfCellSkipAddr = (DWORD)(exe + 0x28ED11);
+        g_pfCellSlowAddr = (DWORD)(exe + dupRva + 0x08);
+        g_pfCellFastAddr = (DWORD)(exe + dupRva + 0xAF);
+        g_pfCellSkipAddr = (DWORD)(exe + dupRva + 0xD8);
         if (InstallRawJmp(exe + dupRva, (void*)&PfSkipDupLookupDetour, 8)) {
             ok14B = true;
             Log("Feature14B installed: sub_68E960 skip-dup-lookup @ %p (fast=%p)",
@@ -2729,7 +2836,7 @@ static void __declspec(naked) DesyncDetour()
         add esp, 8
         popfd
         popad
-        push 0x00C0D528
+        push dword ptr [g_desyncFmtStrVA]
         jmp dword ptr [g_desyncRetAddr]
     }
 }
@@ -2739,13 +2846,13 @@ static void InstallDesyncLogHook(BYTE* exe)
     bool crcOk = false;
     bool dsOk = false;
 
-    const DWORD crcRva = 0x226782;
+    const DWORD crcRva = g_addr->crcSampleRva;
     static const BYTE expCrc[6] = { 0x89, 0x44, 0x24, 0x08, 0xEB, 0x08 };
     if (!RangeReadable((DWORD)(exe + crcRva), 16) ||
         memcmp(exe + crcRva, expCrc, sizeof(expCrc)) != 0) {
         Log("Feature9 SKIP: CrcSample bytes mismatch at %p", exe + crcRva);
     } else {
-        g_crcSampleRetAddr = (DWORD)(exe + 0x226790);
+        g_crcSampleRetAddr = (DWORD)(exe + crcRva + 0x0E);
         if (InstallRawJmp(exe + crcRva, (void*)&CrcSampleDetour, 6)) {
             crcOk = true;
             Log("Feature9 installed: Per-frame CRC ring buffer @ %p (ret=%p)",
@@ -2755,8 +2862,10 @@ static void InstallDesyncLogHook(BYTE* exe)
         }
     }
 
-    const DWORD dsRva = 0x204498;
-    static const BYTE expDs[5] = { 0x68, 0x28, 0xD5, 0xC0, 0x00 };
+    const DWORD dsRva = g_addr->desyncLogRva;
+    g_desyncFmtStrVA = g_addr->desyncFmtStrVA;
+    BYTE expDs[5] = { 0x68, 0, 0, 0, 0 };
+    *(DWORD*)(expDs + 1) = g_desyncFmtStrVA;
     if (!RangeReadable((DWORD)(exe + dsRva), 16) ||
         memcmp(exe + dsRva, expDs, sizeof(expDs)) != 0) {
         Log("Feature9 SKIP: DesyncLog bytes mismatch at %p", exe + dsRva);
@@ -4988,7 +5097,7 @@ static ActivePairState* ActCreateStateAndMigrate(void* tbl)
     st->iterating = false;
     memset(st->buckets, 0xFF, sizeof(st->buckets));
 
-    PFN_EngineFree fnFree = (PFN_EngineFree)0x00416830;
+    PFN_EngineFree fnFree = (PFN_EngineFree)(g_addr->engineFreeVA);
     void** orig = (void**)tbl;
     for (DWORD b = 0; b < ACT_ORIG_BUCKETS; b++) {
         BYTE* cur = (BYTE*)orig[b];
@@ -5066,7 +5175,7 @@ static void* __fastcall ActPairInsert(void* tbl, void* /*edx*/, const void* pair
     if (node) {
         *freelistPtr = *(void**)(node + 0x30);
     } else {
-        node = (BYTE*)((PFN_EngineAlloc)0x004169A0)(0x34);
+        node = (BYTE*)((PFN_EngineAlloc)(g_addr->engineAllocVA))(0x34);
         if (!node) return NULL;
     }
     memcpy(node, pairData, 0x2C);
@@ -5375,7 +5484,7 @@ static void __fastcall ActPairClear(void* tbl, void* /*edx*/)
 
 static void __fastcall ActPairDestroy(void* tbl, void* /*edx*/)
 {
-    PFN_EngineFree fnFree = (PFN_EngineFree)0x00416830;
+    PFN_EngineFree fnFree = (PFN_EngineFree)(g_addr->engineFreeVA);
     DWORD* hdr = (DWORD*)tbl;
     if (hdr[0] == ACT_EXT_MAGIC0 && hdr[2] == ACT_EXT_MAGIC2) {
         ActivePairState* st = (ActivePairState*)hdr[1];
@@ -5411,12 +5520,12 @@ static void __fastcall ActPairDestroy(void* tbl, void* /*edx*/)
 
 static void InstallActivePairOpt(BYTE* exe)
 {
-    const DWORD updateRva  = 0x598010;
-    const DWORD procRva    = 0x5980E0;
-    const DWORD removeRva  = 0x5982B0;
-    const DWORD insertRva  = 0x5985E0;
-    const DWORD clearRva   = 0x597D60;
-    const DWORD destroyRva = 0x598330;
+    const DWORD updateRva  = g_addr->actUpdateRva;
+    const DWORD procRva    = g_addr->actProcRva;
+    const DWORD removeRva  = g_addr->actRemoveRva;
+    const DWORD insertRva  = g_addr->actInsertRva;
+    const DWORD clearRva   = g_addr->actClearRva;
+    const DWORD destroyRva = g_addr->actDestroyRva;
 
     static const BYTE expUpdate[12]  = { 0x8B, 0x81, 0x10, 0xAE, 0x00, 0x00, 0x56, 0x33, 0xF6, 0x57, 0x89, 0xB1 };
     static const BYTE expProc[12]    = { 0x83, 0xEC, 0x0C, 0x53, 0x55, 0x8B, 0xE9, 0x8B, 0x85, 0x10, 0xAE, 0x00 };
@@ -5498,7 +5607,7 @@ static __forceinline BYTE TestKindOfSSE2(const BYTE* filter, const DWORD* objKin
         if (i8 == 0u && _mm_movemask_epi8(_mm_cmpeq_epi32(iOr, zero)) == 0xFFFF) {
             return 0;
         }
-        const DWORD* gforb = (const DWORD*)0x00CDBCD4;
+        const DWORD* gforb = (const DWORD*)(g_addr->objFilterGforbVA);
         __m128i f0 = _mm_loadu_si128((const __m128i*)(gforb + 0));
         __m128i f1 = _mm_loadu_si128((const __m128i*)(gforb + 4));
         __m128i bad = _mm_or_si128(
@@ -5571,8 +5680,8 @@ static BYTE __fastcall HookedObjFilterTest(const BYTE* self, void* /*edx*/,
         objPlayer = *(const BYTE* const*)(obj + 0x418);
         int rel = 1;
         if (queryPlayer) {
-            void* team = ((PFN_ObjGetTeam)0x006DE1E0)(obj, NULL);
-            rel = ((PFN_PlayerGetRel)0x00849840)(queryPlayer, NULL, team);
+            void* team = ((PFN_ObjGetTeam)(g_addr->objGetTeamVA))(obj, NULL);
+            rel = ((PFN_PlayerGetRel)(g_addr->playerGetRelVA))(queryPlayer, NULL, team);
         }
         if (rel == 0) {
             if ((relMask & 2u) == 0u) return 0;
@@ -5595,7 +5704,7 @@ static BYTE __fastcall HookedObjFilterTest(const BYTE* self, void* /*edx*/,
         if (!TestKindOfSSE2(self, (const DWORD*)(tpl + 0xC0))) return 0;
     } else {
         if (!objPlayer) objPlayer = *(const BYTE* const*)(obj + 0x418);
-        if (!((PFN_ObjFilterTestTpl)0x004DFF50)(self, NULL, tpl, objPlayer, queryPlayer, 1u)) {
+        if (!((PFN_ObjFilterTestTpl)(g_addr->objFilterTestTplVA))(self, NULL, tpl, objPlayer, queryPlayer, 1u)) {
             return 0;
         }
     }
@@ -5605,9 +5714,9 @@ static BYTE __fastcall HookedObjFilterTest(const BYTE* self, void* /*edx*/,
 
 static void InstallObjFilterOpt(BYTE* exe)
 {
-    const DWORD kindOfRva = 0x0DC740;
-    const DWORD statusRva = 0x0D9280;
-    const DWORD filterRva = 0x0E39C0;
+    const DWORD kindOfRva = g_addr->objKindOfRva;
+    const DWORD statusRva = g_addr->objStatusRva;
+    const DWORD filterRva = g_addr->objFilterRva;
     static const BYTE expKindOf[6] = { 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x0C };
     static const BYTE expStatus[6] = { 0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0 };
     static const BYTE expFilter[8] = { 0x51, 0x53, 0x55, 0x56, 0x8B, 0x74, 0x24, 0x14 };
@@ -5630,6 +5739,168 @@ static void InstallObjFilterOpt(BYTE* exe)
 }
 
 // ---------------------------------------------------------------------------
+// Feature 19: AudioNullFix (pure AOB scan in .text, Retail + Steam universal)
+//   Fixes rw::audio async stream worker-thread crash (read [eax+0x0C] when
+//   eax == [esi+0x1AC] == NULL, e.g. 0x0096D821 on Steam / 0x009CF281 Retail).
+//   At matched dispatch site (+4, 19 bytes):
+//     8B 86 AC 01 00 00    mov eax, [esi+0x1AC]
+//     52                   push edx
+//     50                   push eax
+//     8D 8E B8 01 00 00    lea ecx, [esi+0x1B8]
+//     E8 xx xx xx xx       call callee (ret 0x24; 7 args = 0x1C already pushed)
+//   Epilog (+23):
+//     5F 5E 5D 5B 83 C4 08 C2 04 00
+// ---------------------------------------------------------------------------
+static DWORD g_audioCalleeAddr = 0;
+static DWORD g_audioEpilogAddr = 0;
+
+static void __stdcall AudioNullLogPrevented()
+{
+    LONG n = InterlockedIncrement(&g_audioNullPrevented);
+    if (n <= 5 || (n % 100) == 0) {
+        Log("Feature19 AudioNullFix: prevented NULL rw::audio stream deref (#%ld)", n);
+    }
+}
+
+static void __declspec(naked) AudioNullDetour()
+{
+    __asm {
+        mov eax, dword ptr [esi + 0x1AC]
+        test eax, eax
+        jz L_audio_null
+        push edx
+        push eax
+        lea ecx, dword ptr [esi + 0x1B8]
+        call dword ptr [g_audioCalleeAddr]
+        jmp dword ptr [g_audioEpilogAddr]
+    L_audio_null:
+        add esp, 0x1C
+        pushad
+        pushfd
+        call AudioNullLogPrevented
+        popfd
+        popad
+        xor eax, eax
+        jmp dword ptr [g_audioEpilogAddr]
+    }
+}
+
+static BYTE* AobScanTextUnique(BYTE* exe, const BYTE* pat, const char* mask, int* hitCountOut)
+{
+    if (hitCountOut) *hitCountOut = 0;
+    if (!exe || !pat || !mask) return NULL;
+    size_t patLen = strlen(mask);
+    if (patLen == 0) return NULL;
+
+    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)exe;
+    if (!RangeReadable((DWORD)dos, sizeof(IMAGE_DOS_HEADER)) ||
+        dos->e_magic != IMAGE_DOS_SIGNATURE ||
+        dos->e_lfanew < 0 || dos->e_lfanew > 0x10000) {
+        return NULL;
+    }
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(exe + dos->e_lfanew);
+    if (!RangeReadable((DWORD)nt, sizeof(IMAGE_NT_HEADERS)) || nt->Signature != IMAGE_NT_SIGNATURE) {
+        return NULL;
+    }
+
+    IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    WORD nSec = nt->FileHeader.NumberOfSections;
+    BYTE* firstHit = NULL;
+    int hits = 0;
+
+    for (WORD s = 0; s < nSec; s++) {
+        if ((sec[s].Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+        DWORD vsize = sec[s].Misc.VirtualSize ? sec[s].Misc.VirtualSize : sec[s].SizeOfRawData;
+        if (vsize < patLen) continue;
+        BYTE* start = exe + sec[s].VirtualAddress;
+        if (!RangeReadable((DWORD)start, vsize)) continue;
+
+        DWORD limit = vsize - (DWORD)patLen;
+        for (DWORD i = 0; i <= limit; i++) {
+            if (mask[0] != '?' && start[i] != pat[0]) continue;
+            bool match = true;
+            for (size_t j = 1; j < patLen; j++) {
+                if (mask[j] != '?' && start[i + j] != pat[j]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                hits++;
+                if (!firstHit) firstHit = start + i;
+                if (hits > 1) {
+                    if (hitCountOut) *hitCountOut = hits;
+                    return NULL;
+                }
+            }
+        }
+    }
+    if (hitCountOut) *hitCountOut = hits;
+    return (hits == 1) ? firstHit : NULL;
+}
+
+static void InstallAudioNullFix(BYTE* exe)
+{
+    static const BYTE patAudio[33] = {
+        0x83, 0xE0, 0xFC, 0x50,
+        0x8B, 0x86, 0xAC, 0x01, 0x00, 0x00,
+        0x52, 0x50,
+        0x8D, 0x8E, 0xB8, 0x01, 0x00, 0x00,
+        0xE8, 0x00, 0x00, 0x00, 0x00,
+        0x5F, 0x5E, 0x5D, 0x5B, 0x83, 0xC4, 0x08, 0xC2, 0x04, 0x00
+    };
+    static const char maskAudio[] = "xxxxxxxxxxxxxxxxxxx????xxxxxxxxxx";
+
+    int hits = 0;
+    BYTE* hit = AobScanTextUnique(exe, patAudio, maskAudio, &hits);
+    if (!hit) {
+        Log("Feature19 SKIP: AudioNullFix AOB scan failed (hits=%d)", hits);
+        return;
+    }
+
+    BYTE* patchSite = hit + 4;
+    BYTE* callSite  = hit + 18;
+    INT32 rel32     = *(INT32*)(callSite + 1);
+    g_audioCalleeAddr = (DWORD)(callSite + 5 + rel32);
+    g_audioEpilogAddr = (DWORD)(hit + 23);
+
+    if (InstallRawJmp(patchSite, (void*)&AudioNullDetour, 19)) {
+        Log("Feature19 installed: AudioNullFix (AOB rw::audio NULL guard) @ %p (callee=%p, epilog=%p)",
+            patchSite, (void*)g_audioCalleeAddr, (void*)g_audioEpilogAddr);
+    } else {
+        Log("Feature19 install FAILED @ %p", patchSite);
+    }
+}
+
+static const GameBuildAddrs* SelectGameBuild(BYTE* exe, DWORD* stampOut)
+{
+    DWORD stamp = 0;
+    __try {
+        IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)exe;
+        if (RangeReadable((DWORD)dos, sizeof(IMAGE_DOS_HEADER)) && dos->e_magic == IMAGE_DOS_SIGNATURE) {
+            IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(exe + dos->e_lfanew);
+            if (RangeReadable((DWORD)nt, sizeof(IMAGE_NT_HEADERS)) && nt->Signature == IMAGE_NT_SIGNATURE) {
+                stamp = nt->FileHeader.TimeDateStamp;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        stamp = 0;
+    }
+    if (stampOut) *stampOut = stamp;
+
+    if (stamp == kSteamAddrs.timeDateStamp) return &kSteamAddrs;
+    if (stamp == kRetailAddrs.timeDateStamp) return &kRetailAddrs;
+
+    // Fallback: probe StateMachine::~StateMachine prologue bytes
+    static const BYTE expDtor[7] = { 0x53, 0x55, 0x8B, 0xD9, 0x8B, 0x4B, 0x04 };
+    if (RangeReadable((DWORD)(exe + kSteamAddrs.smDtorRva), 16) &&
+        memcmp(exe + kSteamAddrs.smDtorRva, expDtor, sizeof(expDtor)) == 0) {
+        return &kSteamAddrs;
+    }
+    return &kRetailAddrs;
+}
+
+// ---------------------------------------------------------------------------
 // Installer thread (runs outside loader lock)
 // ---------------------------------------------------------------------------
 static bool IsTargetGameExe()
@@ -5648,7 +5919,7 @@ static DWORD WINAPI InstallerThread(LPVOID)
     Sleep(300);
 
     if (!IsTargetGameExe()) {
-        Log("RA3Fix v3.4: non-target host process, skipping game patches.");
+        Log("RA3Fix v4.3: non-target host process, skipping game patches.");
         return 0;
     }
 
@@ -5667,8 +5938,12 @@ static DWORD WINAPI InstallerThread(LPVOID)
 
     BYTE* exe = (BYTE*)GetModuleHandleA(NULL);
 
+    DWORD peStamp = 0;
+    g_addr = SelectGameBuild(exe, &peStamp);
+    Log("Detected RA3 build: %s (TimeDateStamp=0x%08X, exe=%p)", g_addr->name, peStamp, exe);
+
     // Fix 1: AptTarget::SetNext
-    const DWORD setNextRva = 0x201620;
+    const DWORD setNextRva = g_addr->setNextRva;
     static const BYTE expSetNext[7] = { 0x53, 0x8B, 0xD9, 0x57, 0x8B, 0x7B, 0x14 };
     if (!RangeReadable((DWORD)(exe + setNextRva), 16) ||
         memcmp(exe + setNextRva, expSetNext, sizeof(expSetNext)) != 0) {
@@ -5743,6 +6018,11 @@ static DWORD WINAPI InstallerThread(LPVOID)
         InstallObjFilterOpt(exe);
     }
 
+    // Feature 19: AudioNullFix (AOB-scanned rw::audio async stream NULL guard)
+    if (g_cfgAudioNullFix) {
+        InstallAudioNullFix(exe);
+    }
+
     // Feature 9: DesyncLog multiplayer CRC mismatch forensics + CRC ring buffer
     if (g_cfgDesyncLog) {
         InstallDesyncLogHook(exe);
@@ -5764,9 +6044,9 @@ static DWORD WINAPI InstallerThread(LPVOID)
         if (wd) CloseHandle(wd);
     }
 
-    Log("RA3Fix v4.2 ready. exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d lanfix=%d lanext=%d actpair=%d objflt=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
-        exe, g_cfgChainDXVK, g_cfgBindCCD0, g_cfgHighPrio,
-        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgObjFilterOpt, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
+    Log("RA3Fix v4.3 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d lanfix=%d lanext=%d actpair=%d objflt=%d audiofix=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
+        g_addr->name, exe, g_cfgChainDXVK, g_cfgBindCCD0, g_cfgHighPrio,
+        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
         g_cfgPerfLog, g_cfgLuaBench, g_cfgAptLog, g_cfgAptCli);
     return 0;
 }
@@ -5815,7 +6095,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         g_realCreate9Ex = (PFN_Direct3DCreate9Ex)GetProcAddress(g_realD3D9, "Direct3DCreate9Ex");
         if (!g_realCreate9) return FALSE;
 
-        Log("RA3Fix v3.4 loaded, backend=%s (%p)", loadedDxvk ? "DXVK" : "System32", g_realD3D9);
+        Log("RA3Fix v4.3 loaded, backend=%s (%p)", loadedDxvk ? "DXVK" : "System32", g_realD3D9);
 
         HANDLE th = CreateThread(NULL, 0, InstallerThread, NULL, 0, NULL);
         if (th) CloseHandle(th);
