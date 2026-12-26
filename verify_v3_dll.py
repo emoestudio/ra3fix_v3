@@ -72,7 +72,11 @@ def main():
     all_ok = True
     for name, rva, expected in hooks:
         in_game = game_bytes[rva:rva + len(expected)]
-        in_dll = (expected in dll_bytes)
+        if name.startswith("DesyncLog"):
+            # v4.3 builds expDs dynamically from g_addr->desyncFmtStrVA (0x00C0D528 on Retail)
+            in_dll = (struct.pack("<I", 0x00C0D528) in dll_bytes)
+        else:
+            in_dll = (expected in dll_bytes)
         rva_le = struct.pack("<I", rva) in dll_bytes
         game_match = (in_game == expected)
         status = "PASS" if (game_match and in_dll and rva_le) else "FAIL"

@@ -80,6 +80,8 @@ def write_apt_cmd(data_dir: str, remote: str | None, lines: list[str], timeout: 
         raw = payload.encode("ascii")
     except UnicodeEncodeError as exc:
         raise ValueError(f"AptCli lines must be ASCII: {exc}") from exc
+    if len(raw) >= 16384:
+        raise ValueError(f"AptCli payload too large ({len(raw)} bytes >= 16384B queue limit)")
     tag = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
     cmd_path = f"{data_dir}\\RA3Apt_cmd.txt"
     tmp_path = f"{data_dir}\\RA3Apt_cmd.txt.stage.{tag}"
@@ -162,6 +164,9 @@ def _run(args: argparse.Namespace) -> int:
 
     if args.cmd == "extrule":
         if args.reset:
+            if any(x is not None for x in (args.sw, args.pve, args.ore, args.cheat, args.ai_cheat)):
+                print(json.dumps({"error": "--reset cannot be combined with rule flags"}, ensure_ascii=False))
+                return 2
             line = "EXTRULE RESET"
             expected = {"sw": "0", "pve": "0", "ore": "0", "cheat": "1.0", "aiCheat": "-1.0"}
         else:
@@ -223,37 +228,43 @@ def _run(args: argparse.Namespace) -> int:
     if args.cmd == "wait-frame":
         deadline = time.monotonic() + args.timeout
         last = None
-        first_pid = None
-        first_tick = None
-        fresh_seen = False
+        last_pid = None
+        last_tick = None
+        last_advance_at = 0.0
+        stale_limit = max(5.0, args.poll * 3.0)
         while time.monotonic() < deadline:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 break
             st = read_status(data_dir, args.remote, timeout=min(15.0, max(2.0, rem)))
             if st:
+                now_mono = time.monotonic()
                 pid = st.get("pid")
                 tick = st.get("tickMs")
-                if first_pid is None or pid != first_pid:
-                    first_pid, first_tick = pid, tick
-                    fresh_seen = False
-                elif tick is not None and first_tick is not None:
-                    delta = (int(tick) - int(first_tick)) & 0xFFFFFFFF
+                tick_advanced = False
+                if last_pid is None or pid != last_pid:
+                    last_pid, last_tick = pid, tick
+                    last_advance_at = 0.0
+                elif tick is not None and last_tick is not None:
+                    delta = (int(tick) - int(last_tick)) & 0xFFFFFFFF
                     if 0 < delta < 0x80000000:
-                        fresh_seen = True
+                        last_tick = tick
+                        last_advance_at = now_mono
+                        tick_advanced = True
+                fresh_live = (last_advance_at > 0.0) and ((now_mono - last_advance_at) <= stale_limit)
                 last = st
                 fr = int(st.get("frame", 0))
                 ds = int(st.get("desync", 0))
                 print(
-                    f"[ra3_cli] {args.remote or 'local'} pid={pid} tick={tick} fresh={int(fresh_seen)} "
+                    f"[ra3_cli] {args.remote or 'local'} pid={pid} tick={tick} fresh={int(fresh_live)} adv={int(tick_advanced)} "
                     f"mode={st.get('mode')} frame={fr}/{args.target} desync={ds} "
                     f"theLan={st.get('theLan')} theNet={st.get('theNetwork')}",
                     flush=True,
                 )
-                if fresh_seen and ds > 0:
+                if fresh_live and ds > 0:
                     print(json.dumps(st, indent=2, ensure_ascii=False))
                     return 3
-                if fresh_seen and fr >= args.target:
+                if fresh_live and tick_advanced and fr >= args.target:
                     print(json.dumps(st, indent=2, ensure_ascii=False))
                     return 0
             rem = deadline - time.monotonic()

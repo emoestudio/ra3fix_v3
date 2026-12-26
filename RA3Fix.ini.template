@@ -55,5 +55,5 @@ ExtCheatMultiplier=1.0
 ExtAICheatMultiplier=-1.0
 ; 1 = ObjFilterOpt (lockstep-safe SSE2 KindOf/Status/TestObject acceleration)
 ObjFilterOpt=1
-; 1 = AudioNullFix (AOB-scanned rw::audio async stream NULL-pointer guard; fixes 0x56d821/0x9CF281 worker-thread crash)
+; 1 = AudioNullFix (AOB-scanned rw::audio async stream NULL-pointer guard; fixes 0x0096D821/0x009CF281 worker-thread crash)
 AudioNullFix=1
