@@ -1,6 +1,6 @@
 # RA3Fix v4.2 — Red Alert 3 (1.12) + Corona Mod 4K 性能优化、局域网修复与扩展规则同步
 
-本工作区（`D:\MyProjects\AI\0_Workbench\ra3fix_v3\`）面向 **Red Alert 3 v1.12.3444.25830 + 日冕 Mod (Corona 3.259)**，通过 `d3d9.dll` 代理层实现 4K 超高画质大兵团性能优化、崩溃防护、DXVK 链式加载、局域网多网卡修复、局域网日冕扩展模式规则同步、纯 CLI 自动化开房与 Lua 压测，并经独立安全/ABI/锁步审计（Kimi k3.2 flash high）签收通过（**0 P0 / 0 P1**）。
+本工作区（`D:\MyProjects\AI\0_Workbench\ra3fix_v3\`）面向 **Red Alert 3 v1.12.3444.25830 + 日冕 Mod (Corona 3.259)**，通过 `d3d9.dll` 代理层实现 4K 超高画质大兵团性能优化、崩溃防护、DXVK 链式加载、局域网多网卡修复、局域网日冕扩展模式规则同步、大厅/房间内 CLI 指令注入与 Lua 压测，并经独立安全/ABI/锁步审计（Kimi k3.2 flash high）签收通过（**0 P0 / 0 P1**）。
 
 ## 1. 核心特性总览（v4.2）
 
@@ -38,7 +38,7 @@
 2. **部署**：
    - 将 `d3d9.dll` 复制到 `D:\Games\Red Alert 3\Data\d3d9.dll`（游戏目录内可保留 `d3d9_dxvk.dll` 供 `ChainDXVK=1` 链式加载；`CrashDiag=1` 已自动优先加载系统 `System32\dbghelp.dll`，不依赖游戏目录老版 2005 `dbghelp.dll`）。
    - 编辑 `D:\Games\Red Alert 3\Data\RA3Fix.ini` 控制开关。
-3. **日常安全配置**（v3.4 默认值，非压测/调试状态必须恢复为此配置）：
+3. **日常安全配置**（v4.2 默认值，非压测/调试状态必须恢复为此配置）：
    ```ini
    [RA3Fix]
    ChainDXVK=1
@@ -56,7 +56,9 @@
    ```
    > **注意**：`RA3Fix.log` 为追加写入；验证多次运行结果时应只读取文件末尾若干行。v3.4 在多人模式（`gameMode ∈ {1,4,6,7}`）下已硬拦截 `LuaBench` 与对局中 `AptCli`，并自动置位 `0x00CE2F5A` 启用 `-verifyClientCRC` 逐帧 CRC 采集与不同步检测。**多人联机时所有玩家应使用同一版 `d3d9.dll` 并保持 `EnableSMFix`、`PathfindOpt`、`DesyncLog` 配置一致。**
 
-## 3. 纯 CLI 自动化开房与压测流程（`AptCli` + `LuaBench`）
+## 3. 混合自动化开房与压测流程（房间内 `AptCli` + `LuaBench`）
+
+> **边界说明**：当前冷启动（`CoronaLauncher`）仍使用 UI Automation，进入局域网大厅/建房/入房/准备仍需混合 UI 点击；`RA3Apt_cmd.txt` 的 `.done` 文件仅表示主线程已原子认领并入队，不代表目标游戏状态已达成（需结合 `LAN STATUS` 日志核验）。
 
 1. 在 `RA3Fix.ini` 中临时开启 `PerfLog=1`、`LuaBench=1`、`AptCli=1`。
 2. 启动游戏进入遭遇战房间后，向 `D:\Games\Red Alert 3\Data\RA3Apt_cmd.txt` 写入指令（`PollAptCliFromPresent` 每 250ms 轮询并重命名为 `.done`，逐条间隔 80ms 调用 `AptDispatch @ 0x008E6340`）：

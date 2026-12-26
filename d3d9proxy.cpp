@@ -809,6 +809,8 @@ static LARGE_INTEGER g_winStartQpc = {0};
 static LARGE_INTEGER g_firstQpc = {0};
 static double g_ftBuf[2048];
 static int g_ftCount = 0;
+static int g_ftExcludedLong = 0;
+static int g_ftExcludedOther = 0;
 static bool g_csvHeaderDone = false;
 
 static int CmpDouble(const void* a, const void* b)
@@ -820,7 +822,13 @@ static int CmpDouble(const void* a, const void* b)
 static void FlushPerfWindow(LARGE_INTEGER now)
 {
     if (g_ftCount < 2) {
+        if (g_ftExcludedLong > 0) {
+            Log("PerfLog: window skipped (frames=%d, excluded_long_ge10s=%d, excluded_other=%d)",
+                g_ftCount, g_ftExcludedLong, g_ftExcludedOther);
+        }
         g_ftCount = 0;
+        g_ftExcludedLong = 0;
+        g_ftExcludedOther = 0;
         g_winStartQpc = now;
         return;
     }
@@ -834,34 +842,81 @@ static void FlushPerfWindow(LARGE_INTEGER now)
     double p95 = g_ftBuf[(int)((g_ftCount - 1) * 0.95)];
     double p99 = g_ftBuf[(int)((g_ftCount - 1) * 0.99)];
     double maxMs = g_ftBuf[g_ftCount - 1];
-    double low1Fps = p99 > 0.0 ? 1000.0 / p99 : 0.0;
+    // True 1% low FPS: 1000 / mean(slowest ceil(N * 1%) frames), so extreme hitches are never hidden.
+    int low1N = (g_ftCount + 99) / 100;
+    if (low1N < 1) low1N = 1;
+    if (low1N > g_ftCount) low1N = g_ftCount;
+    double low1Sum = 0.0;
+    for (int i = g_ftCount - low1N; i < g_ftCount; i++) low1Sum += g_ftBuf[i];
+    double low1AvgMs = low1Sum / low1N;
+    double low1Fps = low1AvgMs > 0.0 ? 1000.0 / low1AvgMs : 0.0;
     double elapsedS = (double)(now.QuadPart - g_firstQpc.QuadPart) / (double)g_qpcFreq.QuadPart;
+
+    static const char* kPerfCsvHdrNoEol =
+        "time,elapsed_s,frames,avg_fps,low1_fps,avg_ms,p50_ms,p95_ms,p99_ms,max_ms,"
+        "setnext_skips,sm_uaf_skips,pf_early_exits,pf_misses,desyncs,excluded_long";
+    static const char* kPerfCsvHdr =
+        "time,elapsed_s,frames,avg_fps,low1_fps,avg_ms,p50_ms,p95_ms,p99_ms,max_ms,"
+        "setnext_skips,sm_uaf_skips,pf_early_exits,pf_misses,desyncs,excluded_long\r\n";
 
     char path[MAX_PATH];
     FmtBuf(path, sizeof(path), "%sRA3Fix_perf.csv", g_dllDir);
-    HANDLE f = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    bool csvReady = true;
+    if (!g_csvHeaderDone) {
+        // Rotate existing CSV if its header schema differs (e.g., legacy 12/15-column files).
+        HANDLE rf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (rf != INVALID_HANDLE_VALUE) {
+            char firstLine[256];
+            DWORD nr = 0;
+            BOOL ok = ReadFile(rf, firstLine, sizeof(firstLine) - 1, &nr, NULL);
+            CloseHandle(rf);
+            if (ok && nr > 0) {
+                firstLine[nr] = '\0';
+                DWORD lineLen = 0;
+                while (lineLen < nr && firstLine[lineLen] != '\r' && firstLine[lineLen] != '\n') lineLen++;
+                DWORD hdrLen = (DWORD)lstrlenA(kPerfCsvHdrNoEol);
+                if (lineLen != hdrLen || memcmp(firstLine, kPerfCsvHdrNoEol, hdrLen) != 0) {
+                    char bakPath[MAX_PATH];
+                    FmtBuf(bakPath, sizeof(bakPath), "%sRA3Fix_perf.prev.csv", g_dllDir);
+                    if (MoveFileExA(path, bakPath, MOVEFILE_REPLACE_EXISTING)) {
+                        Log("PerfLog: rotated legacy-schema RA3Fix_perf.csv -> RA3Fix_perf.prev.csv");
+                    } else {
+                        Log("PerfLog: rotate legacy CSV failed err=%lu (skipping append to avoid schema mix)", GetLastError());
+                        csvReady = false;
+                    }
+                }
+            }
+        }
+    }
+    HANDLE f = csvReady ? CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                      OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)
+                        : INVALID_HANDLE_VALUE;
     if (f != INVALID_HANDLE_VALUE) {
         DWORD w;
         if (!g_csvHeaderDone) {
             LARGE_INTEGER sz = {0};
             GetFileSizeEx(f, &sz);
             if (sz.QuadPart == 0) {
-                const char* hdr = "time,elapsed_s,frames,avg_fps,low1_fps,avg_ms,p50_ms,p95_ms,p99_ms,max_ms,setnext_skips,sm_uaf_skips,pf_early_exits,pf_misses,desyncs\r\n";
-                WriteFile(f, hdr, (DWORD)lstrlenA(hdr), &w, NULL);
+                WriteFile(f, kPerfCsvHdr, (DWORD)lstrlenA(kPerfCsvHdr), &w, NULL);
             }
             g_csvHeaderDone = true;
         }
         SYSTEMTIME st;
         GetLocalTime(&st);
-        char row[320];
+        char row[352];
         int len = _snprintf(row, sizeof(row),
-            "%02u:%02u:%02u,%.1f,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%ld,%ld,%ld,%ld,%ld\r\n",
+            "%02u:%02u:%02u,%.1f,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%ld,%ld,%ld,%ld,%ld,%d\r\n",
             st.wHour, st.wMinute, st.wSecond, elapsedS, g_ftCount,
             avgFps, low1Fps, avgMs, p50, p95, p99, maxMs,
-            g_setNextSkips, g_smUafPrevented, g_pfEarlyExits, g_pfMisses, g_desyncCount);
+            g_setNextSkips, g_smUafPrevented, g_pfEarlyExits, g_pfMisses, g_desyncCount,
+            g_ftExcludedLong);
         if (len > 0) WriteFile(f, row, (DWORD)len, &w, NULL);
         CloseHandle(f);
+    }
+    if (g_ftExcludedLong > 0) {
+        Log("PerfLog: excluded %d frame interval(s) >= 10000ms in 5s window (other=%d)",
+            g_ftExcludedLong, g_ftExcludedOther);
     }
     static int s_pfLogTick = 0;
     if (g_cfgPfOverlapOpt && (++s_pfLogTick % 6) == 0) {
@@ -874,6 +929,8 @@ static void FlushPerfWindow(LARGE_INTEGER now)
         }
     }
     g_ftCount = 0;
+    g_ftExcludedLong = 0;
+    g_ftExcludedOther = 0;
     g_winStartQpc = now;
 }
 
@@ -909,6 +966,10 @@ static BYTE __fastcall HookedPresentWrap(void* self, void* /*edx*/, int arg)
             g_lastQpc = now;
             if (dtMs > 0.1 && dtMs < 10000.0 && g_ftCount < 2048) {
                 g_ftBuf[g_ftCount++] = dtMs;
+            } else if (dtMs >= 10000.0) {
+                g_ftExcludedLong++;
+            } else {
+                g_ftExcludedOther++;
             }
             double winS = (double)(now.QuadPart - g_winStartQpc.QuadPart) / (double)g_qpcFreq.QuadPart;
             if (winS >= 5.0) {
@@ -1067,10 +1128,13 @@ static void PollLuaBenchForState(void* L)
             FmtBuf(donePath, sizeof(donePath), "%sRA3Bench_cmd.lua.done", g_dllDir);
 
             if (GetFileAttributesA(cmdPath) != INVALID_FILE_ATTRIBUTES) {
-                DWORD len = 0;
-                if (ReadTextFileLimited(cmdPath, s_codeBuf, sizeof(s_codeBuf), &len)) {
-                    MoveFileExA(cmdPath, donePath, MOVEFILE_REPLACE_EXISTING);
-                    RunLuaScriptOnMainThread(L, "cmd", s_codeBuf);
+                if (!MoveFileExA(cmdPath, donePath, MOVEFILE_REPLACE_EXISTING)) {
+                    Log("LuaBench: claim MoveFileExA failed err=%lu (skipping)", GetLastError());
+                } else {
+                    DWORD len = 0;
+                    if (ReadTextFileLimited(donePath, s_codeBuf, sizeof(s_codeBuf), &len)) {
+                        RunLuaScriptOnMainThread(L, "cmd", s_codeBuf);
+                    }
                 }
             } else if (g_cfgLuaBenchLoop) {
                 char loopPath[MAX_PATH];
@@ -1249,6 +1313,57 @@ static char g_aptQueueBuf[16384] = {0};
 static char* g_aptQueuePos = NULL;
 static DWORD g_aptNextTick = 0;
 static DWORD g_lastAptPollTick = 0;
+static HWND  g_cachedGameHwnd = NULL;
+
+struct FindHwndCtx {
+    DWORD pid;
+    HWND  best;
+    LONG  bestArea;
+};
+
+static BOOL CALLBACK EnumGameHwndProc(HWND hwnd, LPARAM lp)
+{
+    FindHwndCtx* ctx = (FindHwndCtx*)lp;
+    DWORD wpid = 0;
+    GetWindowThreadProcessId(hwnd, &wpid);
+    if (wpid != ctx->pid || !IsWindowVisible(hwnd)) return TRUE;
+    RECT rc;
+    if (GetClientRect(hwnd, &rc)) {
+        LONG area = (rc.right - rc.left) * (rc.bottom - rc.top);
+        if (area > ctx->bestArea) {
+            ctx->bestArea = area;
+            ctx->best = hwnd;
+        }
+    }
+    return TRUE;
+}
+
+static HWND GetGameMainHwnd()
+{
+    if (g_cachedGameHwnd && IsWindow(g_cachedGameHwnd) && IsWindowVisible(g_cachedGameHwnd)) {
+        return g_cachedGameHwnd;
+    }
+    FindHwndCtx ctx;
+    ctx.pid = GetCurrentProcessId();
+    ctx.best = NULL;
+    ctx.bestArea = 0;
+    EnumWindows(EnumGameHwndProc, (LPARAM)&ctx);
+    g_cachedGameHwnd = ctx.best;
+    return g_cachedGameHwnd;
+}
+
+static void HandleAptCliLanStatus(DWORD frame, DWORD mode)
+{
+    DWORD theLan = 0;
+    __try { theLan = *(DWORD*)0x00CE3A80; } __except (EXCEPTION_EXECUTE_HANDLER) { theLan = 0; }
+    HWND hwnd = GetGameMainHwnd();
+    RECT rc = {0, 0, 0, 0};
+    if (hwnd) GetClientRect(hwnd, &rc);
+    Log("AptCli LAN_STATUS: TheLAN=0x%08X frame=%u mode=%u desync=%ld hwnd=0x%p client=%ldx%ld",
+        theLan, frame, mode, InterlockedCompareExchange(&g_desyncCount, 0, 0),
+        hwnd, rc.right - rc.left, rc.bottom - rc.top);
+    HandleAptCliExtRule("STATUS");
+}
 
 static void PollAptCliFromPresent()
 {
@@ -1256,14 +1371,7 @@ static void PollAptCliFromPresent()
 
     DWORD frame = 0, mode = 0;
     GetGameFrameAndMode(&frame, &mode);
-    if (IsMultiplayerMode(mode) && frame > 0) {
-        if (InterlockedCompareExchange(&g_aptMpBlockLogged, 1, 0) == 0) {
-            Log("AptCli: BLOCKED during active multiplayer match (gameMode=%u frame=%u)", mode, frame);
-        }
-        g_aptQueuePos = NULL;
-        InterlockedExchange(&g_inAptCli, 0);
-        return;
-    }
+    bool inActiveMp = (IsMultiplayerMode(mode) && frame > 0);
 
     DWORD now = GetTickCount();
 
@@ -1273,13 +1381,17 @@ static void PollAptCliFromPresent()
             char cmdPath[MAX_PATH], donePath[MAX_PATH];
             FmtBuf(cmdPath,  sizeof(cmdPath),  "%sRA3Apt_cmd.txt",      g_dllDir);
             FmtBuf(donePath, sizeof(donePath), "%sRA3Apt_cmd.txt.done", g_dllDir);
-            DWORD len = 0;
-            if (GetFileAttributesA(cmdPath) != INVALID_FILE_ATTRIBUTES &&
-                ReadTextFileLimited(cmdPath, g_aptQueueBuf, sizeof(g_aptQueueBuf), &len)) {
-                MoveFileExA(cmdPath, donePath, MOVEFILE_REPLACE_EXISTING);
-                g_aptQueuePos = g_aptQueueBuf;
-                g_aptNextTick = now;
-                Log("AptCli: loaded %u bytes from RA3Apt_cmd.txt", len);
+            if (GetFileAttributesA(cmdPath) != INVALID_FILE_ATTRIBUTES) {
+                if (!MoveFileExA(cmdPath, donePath, MOVEFILE_REPLACE_EXISTING)) {
+                    Log("AptCli: claim MoveFileExA failed err=%lu (skipping)", GetLastError());
+                } else {
+                    DWORD len = 0;
+                    if (ReadTextFileLimited(donePath, g_aptQueueBuf, sizeof(g_aptQueueBuf), &len)) {
+                        g_aptQueuePos = g_aptQueueBuf;
+                        g_aptNextTick = now;
+                        Log("AptCli: claimed & queued %u bytes from RA3Apt_cmd.txt", len);
+                    }
+                }
             }
         }
     }
@@ -1298,6 +1410,14 @@ static void PollAptCliFromPresent()
 
             if (line[0] == '#' || line[0] == ';') {
                 // skip comment
+            } else if (_stricmp(line, "LAN STATUS") == 0 || _stricmp(line, "STATUS") == 0) {
+                HandleAptCliLanStatus(frame, mode);
+                g_aptNextTick = now + 50;
+            } else if (inActiveMp) {
+                if (InterlockedCompareExchange(&g_aptMpBlockLogged, 1, 0) == 0) {
+                    Log("AptCli: BLOCKED during active multiplayer match (gameMode=%u frame=%u)", mode, frame);
+                }
+                g_aptQueuePos = NULL;
             } else if (strncmp(line, "SLEEP ", 6) == 0) {
                 int ms = atoi(line + 6);
                 if (ms < 0) ms = 0;
@@ -2716,6 +2836,13 @@ typedef int      (WSAAPI *PFN_getsockname)(SOCKET s, struct sockaddr* name, int*
 typedef int      (WSAAPI *PFN_getsockopt)(SOCKET s, int level, int optname, char* optval, int* optlen);
 typedef int      (WSAAPI *PFN_WSAGetLastError)(void);
 typedef void     (WSAAPI *PFN_WSASetLastError)(int iError);
+typedef int      (WSAAPI *PFN_WSAStartup)(WORD wVersionRequested, LPWSADATA lpWSAData);
+typedef int      (WSAAPI *PFN_WSACleanup)(void);
+typedef SOCKET   (WSAAPI *PFN_socket)(int af, int type, int protocol);
+typedef int      (WSAAPI *PFN_closesocket)(SOCKET s);
+typedef int      (WSAAPI *PFN_setsockopt)(SOCKET s, int level, int optname, const char* optval, int optlen);
+typedef int      (WSAAPI *PFN_select)(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
+                                      const struct timeval* timeout);
 typedef ULONG    (WINAPI *PFN_GetAdaptersAddresses)(ULONG Family, ULONG Flags, PVOID Reserved,
                                                     PIP_ADAPTER_ADDRESSES AdapterAddresses,
                                                     PULONG SizePointer);
@@ -2724,11 +2851,20 @@ static PFN_gethostbyname        g_origGetHostByName = NULL;
 static PFN_sendto               g_origSendto = NULL;
 static PFN_recvfrom             g_origRecvfrom = NULL;
 static PFN_bind                 g_origBind = NULL;
+static PFN_sendto               g_pfnSendto = NULL;
+static PFN_recvfrom             g_pfnRecvfrom = NULL;
+static PFN_bind                 g_pfnBind = NULL;
 static PFN_gethostname          g_pfnGethostname = NULL;
 static PFN_getsockname          g_pfnGetsockname = NULL;
 static PFN_getsockopt           g_pfnGetsockopt = NULL;
 static PFN_WSAGetLastError      g_pfnWSAGetLastError = NULL;
 static PFN_WSASetLastError      g_pfnWSASetLastError = NULL;
+static PFN_WSAStartup           g_pfnWSAStartup = NULL;
+static PFN_WSACleanup           g_pfnWSACleanup = NULL;
+static PFN_socket               g_pfnSocket = NULL;
+static PFN_closesocket          g_pfnClosesocket = NULL;
+static PFN_setsockopt           g_pfnSetsockopt = NULL;
+static PFN_select               g_pfnSelect = NULL;
 static PFN_GetAdaptersAddresses g_pfnGetAdaptersAddresses = NULL;
 
 static volatile LONG            g_lanBindLogCount = 0;
@@ -3197,6 +3333,9 @@ static DWORD            g_extRuleLastTxTick = 0;
 static DWORD            g_extRuleLastTxSeq = 0;
 static DWORD            g_extRuleLastRxSeq = 0;
 static DWORD            g_extRuleLastRxIp = 0;
+static volatile LONG    g_extRuleThreadStarted = 0;
+static volatile LONG    g_extRuleStop = 0;
+static const WORD       RA3_EXT_RULE_SIDEBAND_PORT = 8095;
 static HMODULE          g_enhVerifiedMod = NULL;
 static bool             g_enhAbiMismatchLogged = false;
 
@@ -3256,6 +3395,42 @@ static DWORD GetPrimaryLanIpNet()
     }
     LeaveCriticalSection(&g_lanLock);
     return ip;
+}
+
+static int GetLanBroadcastTargets(DWORD* outTargets, int maxTargets)
+{
+    if (!outTargets || maxTargets <= 0) return 0;
+    int count = 0;
+    EnterCriticalSection(&g_lanLock);
+    RefreshLanAdaptersLocked();
+    if (g_lanBindIpNet != 0) {
+        for (int i = 0; i < g_lanAdapterCount; i++) {
+            if (g_lanAdapters[i].ipNet == g_lanBindIpNet && g_lanAdapters[i].bcastNet != 0) {
+                outTargets[count++] = g_lanAdapters[i].bcastNet;
+                break;
+            }
+        }
+    }
+    if (count == 0) {
+        for (int i = 0; i < g_lanAdapterCount && count < maxTargets; i++) {
+            if (g_cfgLanFilterVirtual && g_lanAdapters[i].isVirtual) continue;
+            DWORD bc = g_lanAdapters[i].bcastNet;
+            if (bc == 0) continue;
+            bool dup = false;
+            for (int j = 0; j < count; j++) {
+                if (outTargets[j] == bc) { dup = true; break; }
+            }
+            if (!dup) outTargets[count++] = bc;
+        }
+        if (count == 0 && !g_cfgLanFilterVirtual && g_lanAdapterCount > 0 && g_lanAdapters[0].bcastNet != 0) {
+            outTargets[count++] = g_lanAdapters[0].bcastNet;
+        }
+    }
+    LeaveCriticalSection(&g_lanLock);
+    if (count == 0) {
+        outTargets[count++] = INADDR_BROADCAST;
+    }
+    return count;
 }
 
 static DWORD SageCrc32(const BYTE* data, int len)
@@ -3687,6 +3862,18 @@ static void HandleAptCliExtRule(const char* args)
     }
 }
 
+static void BuildExtRulePacket(const ExtRuleState& st, LanExtRulePacket* pkt)
+{
+    memset(pkt, 0, sizeof(*pkt));
+    memcpy(pkt->magic, "RA3EXTR1", 8);
+    pkt->seq = st.seq;
+    pkt->flags = (st.disableSW ? 1u : 0u) | (st.coronaPVE ? 2u : 0u) | (st.scatterOre ? 4u : 0u);
+    lstrcpynA(pkt->cheatMult, st.cheatMult, sizeof(pkt->cheatMult));
+    lstrcpynA(pkt->aiCheatMult, st.aiCheatMult, sizeof(pkt->aiCheatMult));
+    pkt->originatorIp = st.originatorIp;
+    pkt->crc32 = SageCrc32((const BYTE*)pkt, 44);
+}
+
 static void MaybeBroadcastExtRule(SOCKET s, const sockaddr_in* dst)
 {
     if (!g_cfgLanExtRule || !g_origSendto || !dst) return;
@@ -3725,14 +3912,7 @@ static void MaybeBroadcastExtRule(SOCKET s, const sockaddr_in* dst)
     if (!shouldSend) return;
 
     LanExtRulePacket pkt;
-    memset(&pkt, 0, sizeof(pkt));
-    memcpy(pkt.magic, "RA3EXTR1", 8);
-    pkt.seq = st.seq;
-    pkt.flags = (st.disableSW ? 1u : 0u) | (st.coronaPVE ? 2u : 0u) | (st.scatterOre ? 4u : 0u);
-    lstrcpynA(pkt.cheatMult, st.cheatMult, sizeof(pkt.cheatMult));
-    lstrcpynA(pkt.aiCheatMult, st.aiCheatMult, sizeof(pkt.aiCheatMult));
-    pkt.originatorIp = st.originatorIp;
-    pkt.crc32 = SageCrc32((const BYTE*)&pkt, 44);
+    BuildExtRulePacket(st, &pkt);
 
     g_origSendto(s, (const char*)&pkt, (int)sizeof(pkt), 0, (const sockaddr*)dst, (int)sizeof(*dst));
 }
@@ -3780,6 +3960,11 @@ static void HandleIncomingExtRulePacket(const LanExtRulePacket* pkt, DWORD srcIp
     bool shouldLog = false;
 
     EnterCriticalSection(&g_extRuleLock);
+    GetGameFrameAndMode(&frame, &mode);
+    if (frame > 0) {
+        LeaveCriticalSection(&g_extRuleLock);
+        return;
+    }
     bool sameContent = g_extRule.active &&
                        g_extRule.disableSW == sw &&
                        g_extRule.coronaPVE == pve &&
@@ -3797,9 +3982,13 @@ static void HandleIncomingExtRulePacket(const LanExtRulePacket* pkt, DWORD srcIp
         accept = true;
     } else if (pkt->seq > g_extRule.seq) {
         accept = true;
-    } else if (pkt->seq == g_extRule.seq && !sameContent) {
-        if (Swap32(pktOwnerIp) > Swap32(curOwnerIp)) {
+    } else if (pkt->seq == g_extRule.seq) {
+        if (!sameContent && Swap32(pktOwnerIp) > Swap32(curOwnerIp)) {
             accept = true;
+        } else if (sameContent && g_extRule.isOriginator && Swap32(pktOwnerIp) > Swap32(curOwnerIp)) {
+            // Reconcile canonical originator without re-applying identical rules.
+            g_extRule.originatorIp = pktOwnerIp;
+            g_extRule.isOriginator = false;
         }
     }
 
@@ -3815,7 +4004,7 @@ static void HandleIncomingExtRulePacket(const LanExtRulePacket* pkt, DWORD srcIp
         g_extRule.isOriginator = false;
         adopted = true;
     }
-    if (adopted || (sameContent && (srcIpNet != g_extRuleLastRxIp || pkt->seq != g_extRuleLastRxSeq))) {
+    if (adopted || (pkt->seq != g_extRuleLastRxSeq)) {
         g_extRuleLastRxIp = srcIpNet;
         g_extRuleLastRxSeq = pkt->seq;
         shouldLog = true;
@@ -3828,10 +4017,205 @@ static void HandleIncomingExtRulePacket(const LanExtRulePacket* pkt, DWORD srcIp
         Log("LanExtRule: RX from %s seq=%u sw=%d pve=%d ore=%d cheat=%s ai=%s (adopted=%d)",
             ipStr, pkt->seq, sw, pve, ore, cheatBuf, aiBuf, adopted ? 1 : 0);
     }
+    // Stage-only from worker/recvfrom threads: main thread PollLanExtRuleFromPresent
+    // performs all EnhancerCorona.dll memory writes & syncSW/syncPVE while frame == 0.
     if (adopted) {
         InterlockedExchange(&g_extRuleDirty, 1);
-        ApplyExtRulesToEnhancer(false);
     }
+}
+
+static DWORD WINAPI ExtRuleSidebandThread(LPVOID)
+{
+    if (!g_pfnWSAStartup || !g_pfnWSACleanup || !g_pfnSocket || !g_pfnClosesocket ||
+        !g_pfnSetsockopt || !g_pfnBind || !g_pfnSelect || !g_pfnRecvfrom || !g_pfnSendto) {
+        Log("LanExtRule: sideband thread skipped (missing ws2_32 exports)");
+        return 0;
+    }
+
+    WSADATA wsa;
+    if (g_pfnWSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        Log("LanExtRule: sideband WSAStartup failed");
+        return 0;
+    }
+
+    SOCKET sock = g_pfnSocket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == INVALID_SOCKET) {
+        int err = g_pfnWSAGetLastError ? g_pfnWSAGetLastError() : 0;
+        Log("LanExtRule: sideband socket() failed (wsaErr=%d)", err);
+        g_pfnWSACleanup();
+        return 0;
+    }
+
+    int optYes = 1;
+    if (g_pfnSetsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char*)&optYes, sizeof(optYes)) == SOCKET_ERROR) {
+        int err = g_pfnWSAGetLastError ? g_pfnWSAGetLastError() : 0;
+        Log("LanExtRule: sideband SO_REUSEADDR failed (wsaErr=%d)", err);
+    }
+    if (g_pfnSetsockopt(sock, SOL_SOCKET, SO_BROADCAST, (const char*)&optYes, sizeof(optYes)) == SOCKET_ERROR) {
+        int err = g_pfnWSAGetLastError ? g_pfnWSAGetLastError() : 0;
+        Log("LanExtRule: sideband SO_BROADCAST failed (wsaErr=%d), aborting", err);
+        g_pfnClosesocket(sock);
+        g_pfnWSACleanup();
+        return 0;
+    }
+
+    sockaddr_in bindAddr;
+    memset(&bindAddr, 0, sizeof(bindAddr));
+    bindAddr.sin_family = AF_INET;
+    bindAddr.sin_addr.s_addr = INADDR_ANY;
+    bindAddr.sin_port = Swap16(RA3_EXT_RULE_SIDEBAND_PORT);
+    bool bound = false;
+    for (int attempt = 0; attempt < 5 && InterlockedCompareExchange(&g_extRuleStop, 0, 0) == 0; attempt++) {
+        if (g_pfnBind(sock, (const sockaddr*)&bindAddr, sizeof(bindAddr)) != SOCKET_ERROR) {
+            bound = true;
+            break;
+        }
+        int err = g_pfnWSAGetLastError ? g_pfnWSAGetLastError() : 0;
+        Log("LanExtRule: sideband bind(0.0.0.0:%u) attempt %d failed (wsaErr=%d)",
+            (unsigned)RA3_EXT_RULE_SIDEBAND_PORT, attempt + 1, err);
+        for (int s = 0; s < 10 && InterlockedCompareExchange(&g_extRuleStop, 0, 0) == 0; s++) {
+            Sleep(200);
+        }
+    }
+    if (!bound) {
+        g_pfnClosesocket(sock);
+        g_pfnWSACleanup();
+        return 0;
+    }
+
+    Log("LanExtRule: sideband UDP listener active on 0.0.0.0:%u",
+        (unsigned)RA3_EXT_RULE_SIDEBAND_PORT);
+
+    DWORD lastTxSeq = 0;
+    DWORD lastTxTick = 0;
+    DWORD lastErrLogTick = 0;
+    int   burstRemain = 0;
+    int   consecSelectErr = 0;
+
+    while (InterlockedCompareExchange(&g_extRuleStop, 0, 0) == 0) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(sock, &rfds);
+        timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 200000;
+
+        int sel = g_pfnSelect(0, &rfds, NULL, NULL, &tv);
+        if (sel == SOCKET_ERROR) {
+            consecSelectErr++;
+            DWORD errNow = GetTickCount();
+            if (consecSelectErr == 1 || (DWORD)(errNow - lastErrLogTick) >= 5000) {
+                int err = g_pfnWSAGetLastError ? g_pfnWSAGetLastError() : 0;
+                Log("LanExtRule: sideband select() error (wsaErr=%d consec=%d)", err, consecSelectErr);
+                lastErrLogTick = errNow;
+            }
+            if (consecSelectErr >= 30) {
+                Log("LanExtRule: sideband aborting after 30 consecutive select() errors");
+                break;
+            }
+            Sleep(100);
+            continue;
+        }
+        consecSelectErr = 0;
+        if (sel > 0 && rfds.fd_count > 0 && rfds.fd_array[0] == sock) {
+            for (int iter = 0; iter < 32; iter++) {
+                if (iter > 0) {
+                    fd_set pollFds;
+                    FD_ZERO(&pollFds);
+                    FD_SET(sock, &pollFds);
+                    timeval zeroTv;
+                    zeroTv.tv_sec = 0;
+                    zeroTv.tv_usec = 0;
+                    int more = g_pfnSelect(0, &pollFds, NULL, NULL, &zeroTv);
+                    if (more <= 0 || pollFds.fd_count == 0 || pollFds.fd_array[0] != sock) break;
+                }
+                char rxBuf[128];
+                sockaddr_in fromAddr;
+                int fromLen = sizeof(fromAddr);
+                memset(&fromAddr, 0, sizeof(fromAddr));
+                int r = g_pfnRecvfrom(sock, rxBuf, (int)sizeof(rxBuf), 0, (sockaddr*)&fromAddr, &fromLen);
+                if (r <= 0) break;
+                if (r == (int)sizeof(LanExtRulePacket) &&
+                    memcmp(rxBuf, "RA3EXTR1", 8) == 0 &&
+                    fromLen >= (int)sizeof(sockaddr_in) &&
+                    fromAddr.sin_family == AF_INET) {
+                    LanExtRulePacket pktCopy;
+                    memcpy(&pktCopy, rxBuf, sizeof(pktCopy));
+                    HandleIncomingExtRulePacket(&pktCopy, fromAddr.sin_addr.s_addr);
+                }
+            }
+        }
+
+        if (InterlockedCompareExchange(&g_extRuleStop, 0, 0) != 0) break;
+
+        DWORD frame = 0, mode = 0;
+        GetGameFrameAndMode(&frame, &mode);
+        if (frame > 0) continue;
+
+        DWORD now = GetTickCount();
+        DWORD selfIp = GetPrimaryLanIpNet();
+        ExtRuleState st;
+        bool canSend = false;
+        EnterCriticalSection(&g_extRuleLock);
+        if (g_extRule.isOriginator && g_extRule.originatorIp == 0 && selfIp != 0) {
+            g_extRule.originatorIp = selfIp;
+        }
+        st = g_extRule;
+        if (st.active && st.isOriginator && st.appliedSeq == st.seq && st.seq > 0) {
+            canSend = true;
+        }
+        LeaveCriticalSection(&g_extRuleLock);
+
+        if (!canSend) continue;
+
+        bool isNewSeq = (st.seq != lastTxSeq);
+        if (isNewSeq) {
+            lastTxSeq = st.seq;
+            burstRemain = 3;
+        }
+
+        bool due = isNewSeq ||
+                   (burstRemain > 0 && (DWORD)(now - lastTxTick) >= 250) ||
+                   ((DWORD)(now - lastTxTick) >= 1500);
+        if (!due) continue;
+
+        DWORD targets[8];
+        int targetCount = GetLanBroadcastTargets(targets, 8);
+        LanExtRulePacket pkt;
+        BuildExtRulePacket(st, &pkt);
+        bool anySent = false;
+        for (int ti = 0; ti < targetCount; ti++) {
+            sockaddr_in dst;
+            memset(&dst, 0, sizeof(dst));
+            dst.sin_family = AF_INET;
+            dst.sin_port = Swap16(RA3_EXT_RULE_SIDEBAND_PORT);
+            dst.sin_addr.s_addr = targets[ti];
+            int sent = g_pfnSendto(sock, (const char*)&pkt, (int)sizeof(pkt), 0,
+                                   (const sockaddr*)&dst, (int)sizeof(dst));
+            if (sent != SOCKET_ERROR) {
+                anySent = true;
+            } else if (isNewSeq || (DWORD)(now - lastErrLogTick) >= 5000) {
+                int err = g_pfnWSAGetLastError ? g_pfnWSAGetLastError() : 0;
+                char dstStr[32];
+                FmtIPv4(dst.sin_addr.s_addr, dstStr, sizeof(dstStr));
+                Log("LanExtRule: sideband TX seq=%u -> %s:%u FAILED (wsaErr=%d)",
+                    st.seq, dstStr, (unsigned)RA3_EXT_RULE_SIDEBAND_PORT, err);
+                lastErrLogTick = now;
+            }
+            if (isNewSeq && sent != SOCKET_ERROR) {
+                char dstStr[32];
+                FmtIPv4(dst.sin_addr.s_addr, dstStr, sizeof(dstStr));
+                Log("LanExtRule: sideband TX seq=%u -> %s:%u (ret=%d)",
+                    st.seq, dstStr, (unsigned)RA3_EXT_RULE_SIDEBAND_PORT, sent);
+            }
+        }
+        lastTxTick = now;
+        if (anySent && burstRemain > 0) burstRemain--;
+    }
+
+    g_pfnClosesocket(sock);
+    g_pfnWSACleanup();
+    return 0;
 }
 
 static bool IsLanUdpSocket(SOCKET s)
@@ -4041,6 +4425,15 @@ static void InstallLanNicFix(BYTE* base)
     g_pfnGetsockopt  = (PFN_getsockopt)GetProcAddress(hWs2, "getsockopt");
     g_pfnWSAGetLastError = (PFN_WSAGetLastError)GetProcAddress(hWs2, "WSAGetLastError");
     g_pfnWSASetLastError = (PFN_WSASetLastError)GetProcAddress(hWs2, "WSASetLastError");
+    g_pfnWSAStartup  = (PFN_WSAStartup)GetProcAddress(hWs2, "WSAStartup");
+    g_pfnWSACleanup  = (PFN_WSACleanup)GetProcAddress(hWs2, "WSACleanup");
+    g_pfnSocket      = (PFN_socket)GetProcAddress(hWs2, "socket");
+    g_pfnClosesocket = (PFN_closesocket)GetProcAddress(hWs2, "closesocket");
+    g_pfnSetsockopt  = (PFN_setsockopt)GetProcAddress(hWs2, "setsockopt");
+    g_pfnSelect      = (PFN_select)GetProcAddress(hWs2, "select");
+    g_pfnBind        = (PFN_bind)GetProcAddress(hWs2, "bind");
+    g_pfnSendto      = (PFN_sendto)GetProcAddress(hWs2, "sendto");
+    g_pfnRecvfrom    = (PFN_recvfrom)GetProcAddress(hWs2, "recvfrom");
 
     IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
@@ -4124,6 +4517,16 @@ static void InstallLanNicFix(BYTE* base)
     Log("Feature15/17 installed: LanNicFix=%d LanExtRule=%d (gethostbyname=%d sendto=%d recvfrom=%d bind=%d filterVirt=%d bindIP='%s')",
         g_cfgLanNicFix, g_cfgLanExtRule, hookedGethost ? 1 : 0, hookedSendto ? 1 : 0,
         hookedRecvfrom ? 1 : 0, hookedBind ? 1 : 0, g_cfgLanFilterVirtual, g_cfgLanBindIP);
+
+    if (g_cfgLanExtRule && InterlockedCompareExchange(&g_extRuleThreadStarted, 1, 0) == 0) {
+        HANDLE hSideband = CreateThread(NULL, 0, ExtRuleSidebandThread, NULL, 0, NULL);
+        if (hSideband) {
+            CloseHandle(hSideband);
+        } else {
+            InterlockedExchange(&g_extRuleThreadStarted, 0);
+            Log("LanExtRule: CreateThread(ExtRuleSidebandThread) failed (err=%u)", GetLastError());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5125,6 +5528,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         HANDLE th = CreateThread(NULL, 0, InstallerThread, NULL, 0, NULL);
         if (th) CloseHandle(th);
     } else if (reason == DLL_PROCESS_DETACH) {
+        InterlockedExchange(&g_extRuleStop, 1);
         // Intentionally do NOT delete g_smLock while inline hooks remain active
         // so late shutdown calls cannot enter a deleted CRITICAL_SECTION.
     }
