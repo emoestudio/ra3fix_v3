@@ -421,11 +421,20 @@ static void FormatAddrWithModule(DWORD addr, char* out, int outSize)
 
 static void ResumeAndCloseThreads(HANDLE* suspended, int nSusp)
 {
+    int failedCount = 0;
+    DWORD firstErr = 0;
     for (int i = 0; i < nSusp; i++) {
         if (ResumeThread(suspended[i]) == (DWORD)-1) {
-            Log("SuspendOtherThreadsAndPatch: ResumeThread[%d] failed (err=%u)", i, GetLastError());
+            if (failedCount == 0) firstErr = GetLastError();
+            failedCount++;
         }
+    }
+    for (int i = 0; i < nSusp; i++) {
         CloseHandle(suspended[i]);
+    }
+    if (failedCount > 0) {
+        Log("SuspendOtherThreadsAndPatch: ResumeThread failed for %d/%d thread(s) (firstErr=%u)",
+            failedCount, nSusp, firstErr);
     }
 }
 
@@ -665,7 +674,8 @@ static bool IsAddrInCachedExeCode(DWORD addr)
     return false;
 }
 
-static bool ValidatePeImportDir(BYTE* base, IMAGE_IMPORT_DESCRIPTOR** impOut, DWORD* sizeOfImageOut)
+static bool ValidatePeImportDir(BYTE* base, IMAGE_IMPORT_DESCRIPTOR** impOut,
+                                DWORD* impMaxCountOut, DWORD* sizeOfImageOut)
 {
     if (!base) return false;
     __try {
@@ -681,22 +691,51 @@ static bool ValidatePeImportDir(BYTE* base, IMAGE_IMPORT_DESCRIPTOR** impOut, DW
             nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
             return false;
         }
+        WORD optSz = nt->FileHeader.SizeOfOptionalHeader;
+        if (optSz < sizeof(IMAGE_OPTIONAL_HEADER32) || optSz > 0x1000) return false;
+        if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT) return false;
         DWORD sizeOfImage = nt->OptionalHeader.SizeOfImage;
         if (sizeOfImage < 0x1000 || sizeOfImage > 0x7FFFFFFFu) return false;
         if ((DWORD)base > 0xFFFFFFFFu - sizeOfImage) return false;
         IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-        if (!dir.VirtualAddress || dir.VirtualAddress >= sizeOfImage ||
-            sizeof(IMAGE_IMPORT_DESCRIPTOR) > sizeOfImage - dir.VirtualAddress) {
+        if (!dir.VirtualAddress || dir.VirtualAddress >= sizeOfImage) {
+            return false;
+        }
+        DWORD maxBytes = sizeOfImage - dir.VirtualAddress;
+        if (dir.Size > 0 && dir.Size < maxBytes) {
+            maxBytes = dir.Size;
+        }
+        if (maxBytes < sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
             return false;
         }
         IMAGE_IMPORT_DESCRIPTOR* imp = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress);
         if (!RangeReadable((DWORD)imp, sizeof(IMAGE_IMPORT_DESCRIPTOR))) return false;
         if (impOut) *impOut = imp;
+        if (impMaxCountOut) *impMaxCountOut = maxBytes / sizeof(IMAGE_IMPORT_DESCRIPTOR);
         if (sizeOfImageOut) *sizeOfImageOut = sizeOfImage;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+static bool PeStrEqA(const BYTE* base, DWORD sizeOfImage, DWORD rva, const char* target, bool caseInsensitive)
+{
+    if (!base || !target || rva >= sizeOfImage) return false;
+    DWORD need = (DWORD)lstrlenA(target) + 1; // include NUL terminator
+    if (need > sizeOfImage - rva) return false;
+    const char* s = (const char*)(base + rva);
+    if (!RangeReadable((DWORD)s, need)) return false;
+    for (DWORD i = 0; i < need; i++) {
+        unsigned char c1 = (unsigned char)s[i];
+        unsigned char c2 = (unsigned char)target[i];
+        if (caseInsensitive) {
+            if (c1 >= 'A' && c1 <= 'Z') c1 = (unsigned char)(c1 + ('a' - 'A'));
+            if (c2 >= 'A' && c2 <= 'Z') c2 = (unsigned char)(c2 + ('a' - 'A'));
+        }
+        if (c1 != c2) return false;
+    }
+    return true;
 }
 
 static bool IsAddrInExeCode(BYTE* exe, DWORD addr)
@@ -918,20 +957,22 @@ static void PatchExitIat()
 {
     BYTE* base = (BYTE*)GetModuleHandleA(NULL);
     IMAGE_IMPORT_DESCRIPTOR* imp = NULL;
+    DWORD impMaxCount = 0;
     DWORD sizeOfImage = 0;
-    if (!ValidatePeImportDir(base, &imp, &sizeOfImage)) return;
+    if (!ValidatePeImportDir(base, &imp, &impMaxCount, &sizeOfImage)) return;
 
     __try {
-        for (; RangeReadable((DWORD)imp, sizeof(IMAGE_IMPORT_DESCRIPTOR)) && imp->Name; imp++) {
-            if (imp->Name >= sizeOfImage || !imp->FirstThunk || imp->FirstThunk >= sizeOfImage) continue;
-            if (imp->OriginalFirstThunk >= sizeOfImage) continue;
-            const char* dll = (const char*)(base + imp->Name);
-            if (!RangeReadable((DWORD)dll, 12)) continue;
-            if (lstrcmpiA(dll, "MSVCR80.dll") != 0) continue;
+        for (DWORD d = 0; d < impMaxCount; d++) {
+            IMAGE_IMPORT_DESCRIPTOR* cur = &imp[d];
+            if (!RangeReadable((DWORD)cur, sizeof(IMAGE_IMPORT_DESCRIPTOR))) break;
+            if (!cur->Name) break;
+            if (cur->Name >= sizeOfImage || !cur->FirstThunk || cur->FirstThunk >= sizeOfImage) continue;
+            if (cur->OriginalFirstThunk >= sizeOfImage) continue;
+            if (!PeStrEqA(base, sizeOfImage, cur->Name, "MSVCR80.dll", true)) continue;
 
-            IMAGE_THUNK_DATA* oft = imp->OriginalFirstThunk
-                ? (IMAGE_THUNK_DATA*)(base + imp->OriginalFirstThunk) : NULL;
-            IMAGE_THUNK_DATA* ft = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
+            IMAGE_THUNK_DATA* oft = cur->OriginalFirstThunk
+                ? (IMAGE_THUNK_DATA*)(base + cur->OriginalFirstThunk) : NULL;
+            IMAGE_THUNK_DATA* ft = (IMAGE_THUNK_DATA*)(base + cur->FirstThunk);
             for (DWORD i = 0; ; i++) {
                 if ((DWORD)((BYTE*)&ft[i] - base) + sizeof(IMAGE_THUNK_DATA) > sizeOfImage) break;
                 if (!RangeReadable((DWORD)&ft[i], sizeof(IMAGE_THUNK_DATA)) || !ft[i].u1.Function) break;
@@ -941,13 +982,17 @@ static void PatchExitIat()
                 if (oft[i].u1.Ordinal & IMAGE_ORDINAL_FLAG) continue;
                 DWORD nameRva = oft[i].u1.AddressOfData;
                 if (nameRva >= sizeOfImage || sizeOfImage - nameRva <= 2) continue;
-                const char* fname = (const char*)(base + nameRva + 2);
-                if (!RangeReadable((DWORD)fname, 12)) continue;
+                DWORD strRva = nameRva + 2;
                 DWORD replacement = 0;
-                if (lstrcmpA(fname, "exit") == 0 || lstrcmpA(fname, "_exit") == 0 || lstrcmpA(fname, "_amsg_exit") == 0) {
-                    replacement = (DWORD)&HookedExit;
-                } else if (lstrcmpA(fname, "abort") == 0) {
-                    replacement = (DWORD)&HookedAbort;
+                const char* matchedName = NULL;
+                if (PeStrEqA(base, sizeOfImage, strRva, "exit", false)) {
+                    replacement = (DWORD)&HookedExit; matchedName = "exit";
+                } else if (PeStrEqA(base, sizeOfImage, strRva, "_exit", false)) {
+                    replacement = (DWORD)&HookedExit; matchedName = "_exit";
+                } else if (PeStrEqA(base, sizeOfImage, strRva, "_amsg_exit", false)) {
+                    replacement = (DWORD)&HookedExit; matchedName = "_amsg_exit";
+                } else if (PeStrEqA(base, sizeOfImage, strRva, "abort", false)) {
+                    replacement = (DWORD)&HookedAbort; matchedName = "abort";
                 }
                 if (replacement) {
                     DWORD oldProt;
@@ -955,7 +1000,7 @@ static void PatchExitIat()
                                        PAGE_READWRITE, &oldProt)) {
                         InterlockedExchange((volatile LONG*)&ft[i].u1.Function, (LONG)replacement);
                         VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), oldProt, &oldProt);
-                        Log("IAT patched: MSVCR80!%s -> hook (slot %p)", fname, &ft[i].u1.Function);
+                        Log("IAT patched: MSVCR80!%s -> hook (slot %p)", matchedName, &ft[i].u1.Function);
                     }
                 }
             }
@@ -5146,24 +5191,26 @@ static void InstallLanNicFix(BYTE* base)
     g_pfnRecvfrom    = (PFN_recvfrom)GetProcAddress(hWs2, "recvfrom");
 
     IMAGE_IMPORT_DESCRIPTOR* imp = NULL;
+    DWORD impMaxCount = 0;
     DWORD sizeOfImage = 0;
-    if (!ValidatePeImportDir(base, &imp, &sizeOfImage)) return;
+    if (!ValidatePeImportDir(base, &imp, &impMaxCount, &sizeOfImage)) return;
 
     bool hookedGethost = false;
     bool hookedSendto = false;
     bool hookedRecvfrom = false;
     bool hookedBind = false;
     __try {
-        for (; RangeReadable((DWORD)imp, sizeof(IMAGE_IMPORT_DESCRIPTOR)) && imp->Name; imp++) {
-            if (imp->Name >= sizeOfImage || !imp->FirstThunk || imp->FirstThunk >= sizeOfImage) continue;
-            if (imp->OriginalFirstThunk >= sizeOfImage) continue;
-            const char* dll = (const char*)(base + imp->Name);
-            if (!RangeReadable((DWORD)dll, 11)) continue;
-            if (lstrcmpiA(dll, "ws2_32.dll") != 0) continue;
+        for (DWORD d = 0; d < impMaxCount; d++) {
+            IMAGE_IMPORT_DESCRIPTOR* cur = &imp[d];
+            if (!RangeReadable((DWORD)cur, sizeof(IMAGE_IMPORT_DESCRIPTOR))) break;
+            if (!cur->Name) break;
+            if (cur->Name >= sizeOfImage || !cur->FirstThunk || cur->FirstThunk >= sizeOfImage) continue;
+            if (cur->OriginalFirstThunk >= sizeOfImage) continue;
+            if (!PeStrEqA(base, sizeOfImage, cur->Name, "ws2_32.dll", true)) continue;
 
-            IMAGE_THUNK_DATA* oft = imp->OriginalFirstThunk
-                ? (IMAGE_THUNK_DATA*)(base + imp->OriginalFirstThunk) : NULL;
-            IMAGE_THUNK_DATA* ft = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
+            IMAGE_THUNK_DATA* oft = cur->OriginalFirstThunk
+                ? (IMAGE_THUNK_DATA*)(base + cur->OriginalFirstThunk) : NULL;
+            IMAGE_THUNK_DATA* ft = (IMAGE_THUNK_DATA*)(base + cur->FirstThunk);
             for (DWORD i = 0; ; i++) {
                 if ((DWORD)((BYTE*)&ft[i] - base) + sizeof(IMAGE_THUNK_DATA) > sizeOfImage) break;
                 if (!RangeReadable((DWORD)&ft[i], sizeof(IMAGE_THUNK_DATA)) || !ft[i].u1.Function) break;
@@ -5183,13 +5230,11 @@ static void InstallLanNicFix(BYTE* base)
                     } else {
                         DWORD nameRva = oft[i].u1.AddressOfData;
                         if (nameRva < sizeOfImage && sizeOfImage - nameRva > 2) {
-                            const char* fname = (const char*)(base + nameRva + 2);
-                            if (RangeReadable((DWORD)fname, 14)) {
-                                if (lstrcmpA(fname, "gethostbyname") == 0) matchGethost = true;
-                                else if (lstrcmpA(fname, "sendto") == 0) matchSendto = true;
-                                else if (lstrcmpA(fname, "recvfrom") == 0) matchRecvfrom = true;
-                                else if (lstrcmpA(fname, "bind") == 0) matchBind = true;
-                            }
+                            DWORD strRva = nameRva + 2;
+                            if (PeStrEqA(base, sizeOfImage, strRva, "gethostbyname", false)) matchGethost = true;
+                            else if (PeStrEqA(base, sizeOfImage, strRva, "sendto", false)) matchSendto = true;
+                            else if (PeStrEqA(base, sizeOfImage, strRva, "recvfrom", false)) matchRecvfrom = true;
+                            else if (PeStrEqA(base, sizeOfImage, strRva, "bind", false)) matchBind = true;
                         }
                     }
                 }
