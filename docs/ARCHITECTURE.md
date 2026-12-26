@@ -11,8 +11,10 @@ Target binary: `RA3_1.12.game` (ImageBase `0x00400000`, 9,306,112 B, optional 4G
 | F12 `SapPairOpt` | `SapPairOpt=1` | `0x00997C20`, `0x00997C60`, `0x00997CD0`, `0x00998250` | BroadPhase Table #1 (`BP+0x18`) 262,144-bucket hash |
 | F13 `AllocBinOpt` | `AllocBinOpt=1` | `0x00A6CD00`, `0x00A6E52B` | Engine allocator O(1) large-bin link & scan |
 | F14A/B `PathfindOverlapOpt` | `PathfindOverlapOpt=1` | `0x00693000` (+ 12 mutators), `0x0068EC39` | `CheckGoalOverlap` generation-counter cache + skip dup lookup |
-| F15 `LanNicFix` | `LanNicFix=1` | `ws2_32!gethostbyname`, `ws2_32!sendto` | Physical NIC ranking & directed subnet broadcast for LAN discovery |
+| F15 `LanNicFix` | `LanNicFix=1` | `ws2_32!gethostbyname`, `ws2_32!sendto`, `ws2_32!bind` | Physical NIC ranking, LAN `bind` steering (`8086..8093`), directed subnet broadcast |
 | F16 `ActivePairOpt` | `ActivePairOpt=1` | `0x00998010` (naked `ECX` thunk), `0x009980E0`, `0x009982B0`, `0x009985E0`, `0x00997D60`, `0x00998330` | BroadPhase Table #2 (`BP+0xAE10`) 65,536-bucket + 64B dense array + L1 `states[]` |
+| F17 `LanExtRule` | `LanExtRule=1` | `ws2_32!recvfrom`, `ws2_32!sendto`, `EnhancerCorona.dll` (`0x47345C` mtx, `0x2E3D15`/`0x2E3D79`, `0x1932C0`/`0x19AC60`, `0x47A774`) | Corona Mod extended rules in LAN lobbies + 48B `RA3EXTR1` UDP sideband sync (frame-0 only, `g_extRuleApplyLock` serialized) |
+| F18 `ObjFilterOpt` | `ObjFilterOpt=1` | `0x004DC740`, `0x004D9280`, `0x004E39C0` (`KindOf`/`Status`/`TestObject`) | Lockstep-safe SSE2 `ObjectFilter` bitmask acceleration |
 
 ## Safety & Audit Invariants
 1. Every inline code hook verifies 12 expected bytes and `RangeReadable` before patching.

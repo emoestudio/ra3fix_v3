@@ -45,3 +45,13 @@ AptLog=0
 AptCli=0
 ; 1 = ActivePairOpt (BroadPhase Table #2 65536-bucket + dense array + L1 states)
 ActivePairOpt=1
+; 1 = LanExtRule (Corona Mod extended rules in LAN + 48B RA3EXTR1 UDP sideband sync)
+LanExtRule=1
+; Optional default LAN extended rules (applied at frame==0 & synced to peers when non-default)
+ExtDisableSuperWeapon=0
+ExtCoronaPVE=0
+ExtScatterOre=0
+ExtCheatMultiplier=1.0
+ExtAICheatMultiplier=-1.0
+; 1 = ObjFilterOpt (lockstep-safe SSE2 KindOf/Status/TestObject @ 0x004DC740/0x004D9280/0x004E39C0)
+ObjFilterOpt=1

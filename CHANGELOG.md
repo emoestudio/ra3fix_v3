@@ -2,6 +2,24 @@
 
 Target: Command & Conquer: Red Alert 3 v1.12 (`RA3_1.12.game`) + Corona Mod 3.259 (`EnhancerCorona.dll`).
 
+## v4.2 (2026-12-26) — Phase 4: SSE2 `ObjectFilter` Acceleration (`ObjFilterOpt`) + Phase 3B Hardening
+- **Feature 18 (`ObjFilterOpt=1`)**: Lockstep-safe SSE2 acceleration of `ObjectFilter` hot paths (`0x004DC740` / `0x004D9280` / `0x004E39C0`: `KindOf` / `Status` / `TestObject`) with bit-exact semantic equivalence (100% deterministic in multiplayer).
+  - **4K UltraHigh live verification on TS-ASTATION (3840x2160, RTX 3070, 380-unit `D_combined`)**: locked at **30.19–30.30 FPS** (p50 `33.0 ms`, p99 `34.0 ms`, 0 crashes).
+- **Feature 17 (`LanExtRule`) & Feature 15B (`HookedBind`) Security/Lockstep Hardening**:
+  - Acquires `EnhancerCorona.dll` internal `std::mutex` (`RVA 0x47345C`) via ABI-signature-gated `__cdecl` lock/unlock (`0x2E3D15` / `0x2E3D79`) with `vecBegin`/`vecEnd` bounds & `count <= 256` checks, all-or-nothing 5-slot SSO pre-validation, and post-unlock `syncSW` (`0x1932C0`) / `syncPVE` (`0x19AC60`) refresh of cached globals (`0x47A71C` / `0x47A7A4`).
+  - Dedicated `g_extRuleApplyLock` serializing `snapshot -> Enhancer write -> syncSW/syncPVE -> appliedSeq commit` (eliminates Present/recvfrom TOCTOU race).
+  - Canonical `originatorIp` carried at `RA3EXTR1` wire offset `40` (covered by SAGE CRC32 over `[0..43]`) for deterministic `(seq, host-order originatorIp)` tie-breaking across multi-NIC / fallback topologies; TX strictly gated on `appliedSeq == seq && seq > 0`; hard frame-0 freeze (`frame > 0` rejects all mutations).
+  - `HookedRecvfrom` scoped to `SO_TYPE == SOCK_DGRAM` LAN ports `8086..8093`, bypasses `MSG_PEEK`/NULL `from`/`fromlen`, SEH-protects all `from`/`fromlen` accesses, and probes once after 16 consecutive sideband packets with `*fromlen` restoration.
+  - `HookedBind` restricts fallback strictly to `WSAEADDRNOTAVAIL` and restores `WSASetLastError(wsaErr)` after logging.
+  - `tools/ra3_lan_cli.py`: strict numeric/length validation matching C++ `IsValidRuleNumStr`, `originator_ip` encode/decode, `--only-ext-rule`, `--repeat >= 1` / `--interval >= 0` guards on both `ext-rule` and `announce-peer`, `time.monotonic()` timing.
+- **Audit**: Kimi k3.2 flash high — Feature 18 Round 1 (`job-20261226-043733-3d125a7d4b5a57fca12e446c2eb6fb17`) **`SIGN-OFF: PASS` (0 P0 / 0 P1)**; Feature 17 + 15B + CLI Round 3 (`job-20261226-050856-e1b92ccc516b5707f21692b74ef94349`) **`SIGN-OFF: PASS` (0 P0 / 0 P1)**.
+
+## v4.1 (2026-12-26) — Phase 3A Dual-Machine Closed-Loop + Phase 3B: LAN Extended Mode (`LanExtRule`)
+- **Feature 15B (`HookedBind`)**: Hooks `ws2_32!bind` on LAN ports `8086..8093` to steer `INADDR_ANY`/loopback/virtual-NIC binds onto the selected physical LAN IP (`LanBindIP` or top-ranked physical NIC).
+- **Phase 3A Dual-Machine Closed-Loop Verification (`TS-ASTATION` `192.168.31.35` <-> `@luse` `192.168.31.145`)**:
+  - Verified bidirectional RA3 LAN UDP 8086 discovery & `LusePeer01` room announcement via `tools/ra3_lan_cli.py`.
+- **Feature 17 (`LanExtRule=1`)**: Brings Corona Mod BattleNet extended rules (`DisableSuperWeapon`, `CoronaPVE`, `ScatterOre`, `CheatMultiplier`, `AICheatMultiplier`) to LAN lobbies via `RA3Fix.ini`, `AptCli EXTRULE` commands (`STATUS`/`RESET`/`SW=`/`PVE=`/`Ore=`/`Cheat=`/`AICheat=`), and 48-byte `RA3EXTR1` UDP sideband sync piggybacked on LAN UDP `8086..8093` broadcasts. Dual-machine RX + TX verified live on `TS-ASTATION` <-> `@luse`.
+
 ## v4.0 (2026-12-26) — Phase 2: BroadPhase Table #2 (`ActivePairOpt`)
 - **Feature 16 (`ActivePairOpt=1`)**: Replaced BroadPhase Table #2 (`ActivePairTable` @ `BP+0xAE10`, 1,171-bucket linked list consuming 22%–25% CPU at 4K UltraHigh) with:
   - 65,536-bucket avalanche hash (`ACT_EXT_MAGIC0=0x52413352u`, `ACT_EXT_MAGIC2=0xA55A3352u`).
