@@ -1,6 +1,15 @@
 # RA3Fix Changelog
 
-Target: Command & Conquer: Red Alert 3 v1.12 (`RA3_1.12.game`) + Corona Mod 3.259 (`EnhancerCorona.dll`).
+Target: Command & Conquer: Red Alert 3 v1.12 (`RA3_1.12.game` — Retail/Origin & Steam dual-build auto-detection) + Corona Mod 3.259 (`EnhancerCorona.dll`).
+
+## v4.3 (2026-12-26) — Dual-Build Steam/Retail Unlock + Feature 19 (`AudioNullFix`)
+- **Dual-Build Auto-Detection (`Retail-1.12` `0x4A53BB67` & `Steam-1.12` `0x50185C01`)**:
+  - Added `GameBuildAddrs` lookup table and PE `TimeDateStamp` + byte-prologue auto-selector (`SelectGameBuild`), unlocking **100% of all 18 v4.2 fixes & optimizations** (`SetNext`, `StateMachine UAF`, `PresentWrap`, `PathfindOpt`, `HashLookupOpt`, `SapPairOpt`, `AllocBinOpt`, `PathfindOverlapOpt` + 12 mutators + `dupSkip`, `ActivePairOpt`, `ObjFilterOpt`, `DesyncLog` + CRC ring buffer, `LanNicFix`/`LanExtRule`, `CrashDiag`) on **Steam `RA3_1.12.game`** with zero regression on Retail/Origin builds.
+  - Retail and Steam peers can now run the exact same `d3d9.dll` in LAN multiplayer with identical lockstep semantics.
+- **Feature 19 (`AudioNullFix=1`, pure `.text` AOB scan)**:
+  - Guards the `rw::audio` async stream worker-thread dispatch (`[esi+0x1AC] == NULL`) that caused random skirmish/MP crashes reading `[eax+0x0C]` (`0x0096D821` on Steam / `0x009CF281` on Retail).
+  - Locates the dispatch site uniquely via 33-byte AOB signature on both Retail and Steam, safely cleans up the 7 pre-pushed stack arguments (`add esp, 0x1C`), logs the prevented crash, and jumps cleanly to function epilog.
+- **Build Toolchain**: Updated `build.ps1` / added `build_vs.bat` to auto-detect VS 2022 Community or VS 2019 BuildTools x86 toolchains.
 
 ## v4.2 (2026-12-26) — Phase 4: SSE2 `ObjectFilter` Acceleration (`ObjFilterOpt`) + Phase 3B Hardening
 - **Feature 18 (`ObjFilterOpt=1`)**: Lockstep-safe SSE2 acceleration of `ObjectFilter` hot paths (`0x004DC740` / `0x004D9280` / `0x004E39C0`: `KindOf` / `Status` / `TestObject`) with bit-exact semantic equivalence (100% deterministic in multiplayer).
