@@ -419,8 +419,19 @@ static void FormatAddrWithModule(DWORD addr, char* out, int outSize)
     out[outSize - 1] = '\0';
 }
 
+static void ResumeAndCloseThreads(HANDLE* suspended, int nSusp)
+{
+    for (int i = 0; i < nSusp; i++) {
+        if (ResumeThread(suspended[i]) == (DWORD)-1) {
+            Log("SuspendOtherThreadsAndPatch: ResumeThread[%d] failed (err=%u)", i, GetLastError());
+        }
+        CloseHandle(suspended[i]);
+    }
+}
+
 static bool SuspendOtherThreadsAndPatch(BYTE* t, const BYTE jmp5[5], int patchLen)
 {
+    if (!t || patchLen < 5) return false;
     DWORD addr = (DWORD)t;
     DWORD pid = GetCurrentProcessId();
     DWORD selfTid = GetCurrentThreadId();
@@ -430,18 +441,26 @@ static bool SuspendOtherThreadsAndPatch(BYTE* t, const BYTE jmp5[5], int patchLe
         if (snap == INVALID_HANDLE_VALUE) return false;
 
         HANDLE suspended[256];
+        DWORD suspendedTids[256];
         int nSusp = 0;
         bool enumOk = true;
 
         THREADENTRY32 te;
         te.dwSize = sizeof(te);
         if (Thread32First(snap, &te)) {
-            do {
+            for (;;) {
                 if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(DWORD) &&
                     te.th32OwnerProcessID == pid && te.th32ThreadID != selfTid) {
                     HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
                     if (!h) {
-                        if (GetLastError() == ERROR_INVALID_PARAMETER) continue;
+                        if (GetLastError() == ERROR_INVALID_PARAMETER) {
+                            te.dwSize = sizeof(te);
+                            if (!Thread32Next(snap, &te)) {
+                                if (GetLastError() != ERROR_NO_MORE_FILES) enumOk = false;
+                                break;
+                            }
+                            continue;
+                        }
                         enumOk = false;
                         break;
                     }
@@ -455,21 +474,66 @@ static bool SuspendOtherThreadsAndPatch(BYTE* t, const BYTE jmp5[5], int patchLe
                         enumOk = false;
                         break;
                     }
-                    suspended[nSusp++] = h;
+                    suspended[nSusp] = h;
+                    suspendedTids[nSusp] = te.th32ThreadID;
+                    nSusp++;
                 }
                 te.dwSize = sizeof(te);
-            } while (Thread32Next(snap, &te));
+                if (!Thread32Next(snap, &te)) {
+                    if (GetLastError() != ERROR_NO_MORE_FILES) enumOk = false;
+                    break;
+                }
+            }
         } else {
             enumOk = false;
         }
         CloseHandle(snap);
 
         if (!enumOk) {
-            for (int i = 0; i < nSusp; i++) {
-                ResumeThread(suspended[i]);
-                CloseHandle(suspended[i]);
-            }
+            ResumeAndCloseThreads(suspended, nSusp);
             return false;
+        }
+
+        // Second snapshot convergence check: ensure no new thread of this process was spawned mid-enumeration
+        bool converged = true;
+        HANDLE snap2 = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap2 == INVALID_HANDLE_VALUE) {
+            converged = false;
+        } else {
+            THREADENTRY32 te2;
+            te2.dwSize = sizeof(te2);
+            if (Thread32First(snap2, &te2)) {
+                for (;;) {
+                    if (te2.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(DWORD) &&
+                        te2.th32OwnerProcessID == pid && te2.th32ThreadID != selfTid) {
+                        bool known = false;
+                        for (int i = 0; i < nSusp; i++) {
+                            if (suspendedTids[i] == te2.th32ThreadID) {
+                                known = true;
+                                break;
+                            }
+                        }
+                        if (!known) {
+                            converged = false;
+                            break;
+                        }
+                    }
+                    te2.dwSize = sizeof(te2);
+                    if (!Thread32Next(snap2, &te2)) {
+                        if (GetLastError() != ERROR_NO_MORE_FILES) converged = false;
+                        break;
+                    }
+                }
+            } else {
+                converged = false;
+            }
+            CloseHandle(snap2);
+        }
+
+        if (!converged) {
+            ResumeAndCloseThreads(suspended, nSusp);
+            Sleep(1);
+            continue;
         }
 
         bool clear = true;
@@ -491,17 +555,11 @@ static bool SuspendOtherThreadsAndPatch(BYTE* t, const BYTE jmp5[5], int patchLe
             memcpy(t, jmp5, 5);
             for (int i = 5; i < patchLen; i++) t[i] = 0x90;
             FlushInstructionCache(GetCurrentProcess(), t, (SIZE_T)patchLen);
-            for (int i = 0; i < nSusp; i++) {
-                ResumeThread(suspended[i]);
-                CloseHandle(suspended[i]);
-            }
+            ResumeAndCloseThreads(suspended, nSusp);
             return true;
         }
 
-        for (int i = 0; i < nSusp; i++) {
-            ResumeThread(suspended[i]);
-            CloseHandle(suspended[i]);
-        }
+        ResumeAndCloseThreads(suspended, nSusp);
         Sleep(1);
     }
     return false;
@@ -509,42 +567,30 @@ static bool SuspendOtherThreadsAndPatch(BYTE* t, const BYTE jmp5[5], int patchLe
 
 static bool AtomicWriteJmp(void* target, void* dest, int patchLen)
 {
+    if (!target || patchLen < 5) return false;
     BYTE* t = (BYTE*)target;
     DWORD addr = (DWORD)target;
-    DWORD alignedAddr = addr & ~7u;
-    int off = (int)(addr - alignedAddr);
 
     BYTE jmp5[5];
     jmp5[0] = 0xE9;
     *(DWORD*)(jmp5 + 1) = (DWORD)dest - (addr + 5);
 
-    if (off + 5 <= 8 && patchLen <= 8) {
-        // Single 8-byte aligned CAS covers the entire patch atomically
-        volatile long long* slot = (volatile long long*)alignedAddr;
-        for (int attempt = 0; attempt < 8; attempt++) {
-            long long oldVal = *slot;
-            BYTE buf[8];
-            memcpy(buf, &oldVal, 8);
-            memcpy(buf + off, jmp5, 5);
-            int endInQword = off + patchLen;
-            if (endInQword > 8) endInQword = 8;
-            for (int i = off + 5; i < endInQword; i++) buf[i] = 0x90;
-            long long newVal = 0;
-            memcpy(&newVal, buf, 8);
-            if (_InterlockedCompareExchange64(slot, newVal, oldVal) == oldVal) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // Multi-byte / straddling-boundary patch: suspend other threads & verify EIP outside patch range
+    // Always suspend other threads, verify snapshot convergence, and verify EIP outside patch range
     return SuspendOtherThreadsAndPatch(t, jmp5, patchLen);
 }
 
-static bool GetExeCodeRange(BYTE* exe, DWORD* loOut, DWORD* hiOut)
+static const int MAX_EXE_CODE_SECTIONS = 16;
+static DWORD g_exeCodeLo[MAX_EXE_CODE_SECTIONS];
+static DWORD g_exeCodeHi[MAX_EXE_CODE_SECTIONS];
+static int   g_exeCodeCount = 0;
+static LONG  g_exeCodeInited = 0; // 0=not tried, 1=ok, -1=failed
+
+static bool InitExeCodeSections(BYTE* exe, DWORD* minLoOut, DWORD* maxHiOut)
 {
     if (!exe) return false;
+    DWORD loArr[MAX_EXE_CODE_SECTIONS];
+    DWORD hiArr[MAX_EXE_CODE_SECTIONS];
+    int count = 0;
     DWORD minLo = 0xFFFFFFFFu;
     DWORD maxHi = 0;
     __try {
@@ -556,7 +602,8 @@ static bool GetExeCodeRange(BYTE* exe, DWORD* loOut, DWORD* hiOut)
         }
         IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(exe + dos->e_lfanew);
         if (!RangeReadable((DWORD)nt, sizeof(IMAGE_NT_HEADERS)) ||
-            nt->Signature != IMAGE_NT_SIGNATURE) {
+            nt->Signature != IMAGE_NT_SIGNATURE ||
+            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
             return false;
         }
         WORD optSz = nt->FileHeader.SizeOfOptionalHeader;
@@ -573,19 +620,83 @@ static bool GetExeCodeRange(BYTE* exe, DWORD* loOut, DWORD* hiOut)
             DWORD vaddr = sec[s].VirtualAddress;
             DWORD vsize = sec[s].Misc.VirtualSize ? sec[s].Misc.VirtualSize : sec[s].SizeOfRawData;
             if (vsize == 0 || vaddr >= sizeOfImage || vsize > sizeOfImage - vaddr) continue;
+            if (vaddr > 0xFFFFFFFFu - (DWORD)exe) continue;
             DWORD lo = (DWORD)exe + vaddr;
+            if (vsize > 0xFFFFFFFFu - lo) continue;
             DWORD hi = lo + vsize;
-            if (hi < lo) continue;
+            if (hi <= lo) continue;
+            if (count >= MAX_EXE_CODE_SECTIONS) return false;
+            loArr[count] = lo;
+            hiArr[count] = hi;
+            count++;
             if (lo < minLo) minLo = lo;
             if (hi > maxHi) maxHi = hi;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
-    if (minLo >= maxHi) return false;
-    if (loOut) *loOut = minLo;
-    if (hiOut) *hiOut = maxHi;
+    if (count == 0 || minLo >= maxHi) return false;
+    for (int i = 0; i < count; i++) {
+        g_exeCodeLo[i] = loArr[i];
+        g_exeCodeHi[i] = hiArr[i];
+    }
+    g_exeCodeCount = count;
+    InterlockedExchange(&g_exeCodeInited, 1);
+    if (minLoOut) *minLoOut = minLo;
+    if (maxHiOut) *maxHiOut = maxHi;
     return true;
+}
+
+static bool IsAddrInCachedExeCode(DWORD addr)
+{
+    LONG st = InterlockedCompareExchange(&g_exeCodeInited, 0, 0);
+    if (st == 0) {
+        BYTE* exe = (BYTE*)GetModuleHandleA(NULL);
+        if (!InitExeCodeSections(exe, NULL, NULL)) {
+            InterlockedCompareExchange(&g_exeCodeInited, -1, 0);
+            return false;
+        }
+        st = 1;
+    }
+    if (st != 1) return false;
+    for (int i = 0; i < g_exeCodeCount; i++) {
+        if (addr >= g_exeCodeLo[i] && addr < g_exeCodeHi[i]) return true;
+    }
+    return false;
+}
+
+static bool ValidatePeImportDir(BYTE* base, IMAGE_IMPORT_DESCRIPTOR** impOut, DWORD* sizeOfImageOut)
+{
+    if (!base) return false;
+    __try {
+        IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
+        if (!RangeReadable((DWORD)dos, sizeof(IMAGE_DOS_HEADER)) ||
+            dos->e_magic != IMAGE_DOS_SIGNATURE ||
+            dos->e_lfanew < 0 || dos->e_lfanew > 0x10000) {
+            return false;
+        }
+        IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+        if (!RangeReadable((DWORD)nt, sizeof(IMAGE_NT_HEADERS)) ||
+            nt->Signature != IMAGE_NT_SIGNATURE ||
+            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
+            return false;
+        }
+        DWORD sizeOfImage = nt->OptionalHeader.SizeOfImage;
+        if (sizeOfImage < 0x1000 || sizeOfImage > 0x7FFFFFFFu) return false;
+        if ((DWORD)base > 0xFFFFFFFFu - sizeOfImage) return false;
+        IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        if (!dir.VirtualAddress || dir.VirtualAddress >= sizeOfImage ||
+            sizeof(IMAGE_IMPORT_DESCRIPTOR) > sizeOfImage - dir.VirtualAddress) {
+            return false;
+        }
+        IMAGE_IMPORT_DESCRIPTOR* imp = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress);
+        if (!RangeReadable((DWORD)imp, sizeof(IMAGE_IMPORT_DESCRIPTOR))) return false;
+        if (impOut) *impOut = imp;
+        if (sizeOfImageOut) *sizeOfImageOut = sizeOfImage;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 static bool IsAddrInExeCode(BYTE* exe, DWORD addr)
@@ -600,7 +711,8 @@ static bool IsAddrInExeCode(BYTE* exe, DWORD addr)
         }
         IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(exe + dos->e_lfanew);
         if (!RangeReadable((DWORD)nt, sizeof(IMAGE_NT_HEADERS)) ||
-            nt->Signature != IMAGE_NT_SIGNATURE) {
+            nt->Signature != IMAGE_NT_SIGNATURE ||
+            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
             return false;
         }
         WORD optSz = nt->FileHeader.SizeOfOptionalHeader;
@@ -617,9 +729,11 @@ static bool IsAddrInExeCode(BYTE* exe, DWORD addr)
             DWORD vaddr = sec[s].VirtualAddress;
             DWORD vsize = sec[s].Misc.VirtualSize ? sec[s].Misc.VirtualSize : sec[s].SizeOfRawData;
             if (vsize == 0 || vaddr >= sizeOfImage || vsize > sizeOfImage - vaddr) continue;
+            if (vaddr > 0xFFFFFFFFu - (DWORD)exe) continue;
             DWORD lo = (DWORD)exe + vaddr;
+            if (vsize > 0xFFFFFFFFu - lo) continue;
             DWORD hi = lo + vsize;
-            if (hi < lo) continue;
+            if (hi <= lo) continue;
             if (addr >= lo && addr < hi) return true;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -704,9 +818,6 @@ static void LogSetNextSkip(const char* fmt, ...)
     }
 }
 
-static DWORD g_exeTextLo = 0;
-static DWORD g_exeTextHi = 0;
-
 static bool ValidateSetNext(void* self, int* outParam)
 {
     if ((DWORD)self < 0x10000) {
@@ -729,21 +840,22 @@ static bool ValidateSetNext(void* self, int* outParam)
             return false;
         }
 
-        DWORD lo = g_exeTextLo;
-        DWORD hi = g_exeTextHi;
-        if (!lo) {
+        if (InterlockedCompareExchange(&g_exeCodeInited, 0, 0) == 0) {
             BYTE* exe = (BYTE*)GetModuleHandleA(NULL);
-            if (!GetExeCodeRange(exe, &lo, &hi)) {
-                LogSetNextSkip("failed to resolve PE code range -> skip");
+            if (!InitExeCodeSections(exe, NULL, NULL)) {
+                InterlockedCompareExchange(&g_exeCodeInited, -1, 0);
+                LogSetNextSkip("failed to resolve PE code sections -> skip");
                 return false;
             }
-            g_exeTextLo = lo;
-            g_exeTextHi = hi;
+        }
+        if (InterlockedCompareExchange(&g_exeCodeInited, 0, 0) != 1) {
+            LogSetNextSkip("PE code sections unavailable -> skip");
+            return false;
         }
         for (DWORD i = 0; i < count; i++) {
             DWORD fn = *(DWORD*)(array + i * 16);
-            if (fn < lo || fn >= hi) {
-                LogSetNextSkip("entry[%u] fn=0x%08X outside .text, self=%p array=0x%08X count=%u -> skip",
+            if (!IsAddrInCachedExeCode(fn)) {
+                LogSetNextSkip("entry[%u] fn=0x%08X outside executable PE sections, self=%p array=0x%08X count=%u -> skip",
                     i, fn, self, array, count);
                 return false;
             }
@@ -805,40 +917,51 @@ static void __cdecl HookedAbort()
 static void PatchExitIat()
 {
     BYTE* base = (BYTE*)GetModuleHandleA(NULL);
-    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
-    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
-    IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dir.VirtualAddress) return;
+    IMAGE_IMPORT_DESCRIPTOR* imp = NULL;
+    DWORD sizeOfImage = 0;
+    if (!ValidatePeImportDir(base, &imp, &sizeOfImage)) return;
 
-    IMAGE_IMPORT_DESCRIPTOR* imp = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress);
-    for (; imp->Name; imp++) {
-        const char* dll = (const char*)(base + imp->Name);
-        if (lstrcmpiA(dll, "MSVCR80.dll") != 0) continue;
+    __try {
+        for (; RangeReadable((DWORD)imp, sizeof(IMAGE_IMPORT_DESCRIPTOR)) && imp->Name; imp++) {
+            if (imp->Name >= sizeOfImage || !imp->FirstThunk || imp->FirstThunk >= sizeOfImage) continue;
+            if (imp->OriginalFirstThunk >= sizeOfImage) continue;
+            const char* dll = (const char*)(base + imp->Name);
+            if (!RangeReadable((DWORD)dll, 12)) continue;
+            if (lstrcmpiA(dll, "MSVCR80.dll") != 0) continue;
 
-        IMAGE_THUNK_DATA* oft = imp->OriginalFirstThunk
-            ? (IMAGE_THUNK_DATA*)(base + imp->OriginalFirstThunk) : NULL;
-        IMAGE_THUNK_DATA* ft = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
-        for (DWORD i = 0; ft[i].u1.Function; i++) {
-            if (!oft || (oft[i].u1.Ordinal & IMAGE_ORDINAL_FLAG)) continue;
-            const char* fname = (const char*)(base + oft[i].u1.AddressOfData + 2);
-            DWORD replacement = 0;
-            if (lstrcmpA(fname, "exit") == 0 || lstrcmpA(fname, "_exit") == 0 || lstrcmpA(fname, "_amsg_exit") == 0) {
-                replacement = (DWORD)&HookedExit;
-            } else if (lstrcmpA(fname, "abort") == 0) {
-                replacement = (DWORD)&HookedAbort;
-            }
-            if (replacement) {
-                DWORD oldProt;
-                if (VirtualProtect(&ft[i].u1.Function, sizeof(DWORD),
-                                   PAGE_READWRITE, &oldProt)) {
-                    ft[i].u1.Function = replacement;
-                    VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), oldProt, &oldProt);
-                    Log("IAT patched: MSVCR80!%s -> hook (slot %p)", fname, &ft[i].u1.Function);
+            IMAGE_THUNK_DATA* oft = imp->OriginalFirstThunk
+                ? (IMAGE_THUNK_DATA*)(base + imp->OriginalFirstThunk) : NULL;
+            IMAGE_THUNK_DATA* ft = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
+            for (DWORD i = 0; ; i++) {
+                if ((DWORD)((BYTE*)&ft[i] - base) + sizeof(IMAGE_THUNK_DATA) > sizeOfImage) break;
+                if (!RangeReadable((DWORD)&ft[i], sizeof(IMAGE_THUNK_DATA)) || !ft[i].u1.Function) break;
+                if (!oft) continue;
+                if ((DWORD)((BYTE*)&oft[i] - base) + sizeof(IMAGE_THUNK_DATA) > sizeOfImage) break;
+                if (!RangeReadable((DWORD)&oft[i], sizeof(IMAGE_THUNK_DATA))) break;
+                if (oft[i].u1.Ordinal & IMAGE_ORDINAL_FLAG) continue;
+                DWORD nameRva = oft[i].u1.AddressOfData;
+                if (nameRva >= sizeOfImage || sizeOfImage - nameRva <= 2) continue;
+                const char* fname = (const char*)(base + nameRva + 2);
+                if (!RangeReadable((DWORD)fname, 12)) continue;
+                DWORD replacement = 0;
+                if (lstrcmpA(fname, "exit") == 0 || lstrcmpA(fname, "_exit") == 0 || lstrcmpA(fname, "_amsg_exit") == 0) {
+                    replacement = (DWORD)&HookedExit;
+                } else if (lstrcmpA(fname, "abort") == 0) {
+                    replacement = (DWORD)&HookedAbort;
+                }
+                if (replacement) {
+                    DWORD oldProt;
+                    if (VirtualProtect(&ft[i].u1.Function, sizeof(DWORD),
+                                       PAGE_READWRITE, &oldProt)) {
+                        InterlockedExchange((volatile LONG*)&ft[i].u1.Function, (LONG)replacement);
+                        VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), oldProt, &oldProt);
+                        Log("IAT patched: MSVCR80!%s -> hook (slot %p)", fname, &ft[i].u1.Function);
+                    }
                 }
             }
         }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("PatchExitIat: exception 0x%08X", GetExceptionCode());
     }
 }
 
@@ -5022,79 +5145,91 @@ static void InstallLanNicFix(BYTE* base)
     g_pfnSendto      = (PFN_sendto)GetProcAddress(hWs2, "sendto");
     g_pfnRecvfrom    = (PFN_recvfrom)GetProcAddress(hWs2, "recvfrom");
 
-    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
-    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
-    IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dir.VirtualAddress) return;
+    IMAGE_IMPORT_DESCRIPTOR* imp = NULL;
+    DWORD sizeOfImage = 0;
+    if (!ValidatePeImportDir(base, &imp, &sizeOfImage)) return;
 
     bool hookedGethost = false;
     bool hookedSendto = false;
     bool hookedRecvfrom = false;
     bool hookedBind = false;
-    IMAGE_IMPORT_DESCRIPTOR* imp = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress);
-    for (; imp->Name; imp++) {
-        const char* dll = (const char*)(base + imp->Name);
-        if (lstrcmpiA(dll, "ws2_32.dll") != 0) continue;
+    __try {
+        for (; RangeReadable((DWORD)imp, sizeof(IMAGE_IMPORT_DESCRIPTOR)) && imp->Name; imp++) {
+            if (imp->Name >= sizeOfImage || !imp->FirstThunk || imp->FirstThunk >= sizeOfImage) continue;
+            if (imp->OriginalFirstThunk >= sizeOfImage) continue;
+            const char* dll = (const char*)(base + imp->Name);
+            if (!RangeReadable((DWORD)dll, 11)) continue;
+            if (lstrcmpiA(dll, "ws2_32.dll") != 0) continue;
 
-        IMAGE_THUNK_DATA* oft = imp->OriginalFirstThunk
-            ? (IMAGE_THUNK_DATA*)(base + imp->OriginalFirstThunk) : NULL;
-        IMAGE_THUNK_DATA* ft = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
-        for (DWORD i = 0; ft[i].u1.Function; i++) {
-            bool matchGethost = false;
-            bool matchSendto = false;
-            bool matchRecvfrom = false;
-            bool matchBind = false;
-            if (oft) {
-                if (oft[i].u1.Ordinal & IMAGE_ORDINAL_FLAG) {
-                    WORD ord = (WORD)IMAGE_ORDINAL(oft[i].u1.Ordinal);
-                    if (ord == 52) matchGethost = true;
-                    else if (ord == 20) matchSendto = true;
-                    else if (ord == 17) matchRecvfrom = true;
-                    else if (ord == 2) matchBind = true;
-                } else {
-                    const char* fname = (const char*)(base + oft[i].u1.AddressOfData + 2);
-                    if (lstrcmpA(fname, "gethostbyname") == 0) matchGethost = true;
-                    else if (lstrcmpA(fname, "sendto") == 0) matchSendto = true;
-                    else if (lstrcmpA(fname, "recvfrom") == 0) matchRecvfrom = true;
-                    else if (lstrcmpA(fname, "bind") == 0) matchBind = true;
+            IMAGE_THUNK_DATA* oft = imp->OriginalFirstThunk
+                ? (IMAGE_THUNK_DATA*)(base + imp->OriginalFirstThunk) : NULL;
+            IMAGE_THUNK_DATA* ft = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
+            for (DWORD i = 0; ; i++) {
+                if ((DWORD)((BYTE*)&ft[i] - base) + sizeof(IMAGE_THUNK_DATA) > sizeOfImage) break;
+                if (!RangeReadable((DWORD)&ft[i], sizeof(IMAGE_THUNK_DATA)) || !ft[i].u1.Function) break;
+                bool matchGethost = false;
+                bool matchSendto = false;
+                bool matchRecvfrom = false;
+                bool matchBind = false;
+                if (oft) {
+                    if ((DWORD)((BYTE*)&oft[i] - base) + sizeof(IMAGE_THUNK_DATA) > sizeOfImage) break;
+                    if (!RangeReadable((DWORD)&oft[i], sizeof(IMAGE_THUNK_DATA))) break;
+                    if (oft[i].u1.Ordinal & IMAGE_ORDINAL_FLAG) {
+                        WORD ord = (WORD)IMAGE_ORDINAL(oft[i].u1.Ordinal);
+                        if (ord == 52) matchGethost = true;
+                        else if (ord == 20) matchSendto = true;
+                        else if (ord == 17) matchRecvfrom = true;
+                        else if (ord == 2) matchBind = true;
+                    } else {
+                        DWORD nameRva = oft[i].u1.AddressOfData;
+                        if (nameRva < sizeOfImage && sizeOfImage - nameRva > 2) {
+                            const char* fname = (const char*)(base + nameRva + 2);
+                            if (RangeReadable((DWORD)fname, 14)) {
+                                if (lstrcmpA(fname, "gethostbyname") == 0) matchGethost = true;
+                                else if (lstrcmpA(fname, "sendto") == 0) matchSendto = true;
+                                else if (lstrcmpA(fname, "recvfrom") == 0) matchRecvfrom = true;
+                                else if (lstrcmpA(fname, "bind") == 0) matchBind = true;
+                            }
+                        }
+                    }
                 }
-            }
-            if (matchGethost && g_cfgLanNicFix && !hookedGethost) {
-                DWORD oldProt;
-                if (VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), PAGE_READWRITE, &oldProt)) {
-                    g_origGetHostByName = (PFN_gethostbyname)ft[i].u1.Function;
-                    InterlockedExchange((volatile LONG*)&ft[i].u1.Function, (LONG)(DWORD)&HookedGetHostByName);
-                    VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), oldProt, &oldProt);
-                    hookedGethost = true;
-                }
-            } else if (matchSendto && (g_cfgLanNicFix || g_cfgLanExtRule) && !hookedSendto) {
-                DWORD oldProt;
-                if (VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), PAGE_READWRITE, &oldProt)) {
-                    g_origSendto = (PFN_sendto)ft[i].u1.Function;
-                    InterlockedExchange((volatile LONG*)&ft[i].u1.Function, (LONG)(DWORD)&HookedSendto);
-                    VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), oldProt, &oldProt);
-                    hookedSendto = true;
-                }
-            } else if (matchRecvfrom && g_cfgLanExtRule && !hookedRecvfrom) {
-                DWORD oldProt;
-                if (VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), PAGE_READWRITE, &oldProt)) {
-                    g_origRecvfrom = (PFN_recvfrom)ft[i].u1.Function;
-                    InterlockedExchange((volatile LONG*)&ft[i].u1.Function, (LONG)(DWORD)&HookedRecvfrom);
-                    VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), oldProt, &oldProt);
-                    hookedRecvfrom = true;
-                }
-            } else if (matchBind && g_cfgLanNicFix && !hookedBind) {
-                DWORD oldProt;
-                if (VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), PAGE_READWRITE, &oldProt)) {
-                    g_origBind = (PFN_bind)ft[i].u1.Function;
-                    InterlockedExchange((volatile LONG*)&ft[i].u1.Function, (LONG)(DWORD)&HookedBind);
-                    VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), oldProt, &oldProt);
-                    hookedBind = true;
+                if (matchGethost && g_cfgLanNicFix && !hookedGethost) {
+                    DWORD oldProt;
+                    if (VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), PAGE_READWRITE, &oldProt)) {
+                        g_origGetHostByName = (PFN_gethostbyname)ft[i].u1.Function;
+                        InterlockedExchange((volatile LONG*)&ft[i].u1.Function, (LONG)(DWORD)&HookedGetHostByName);
+                        VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), oldProt, &oldProt);
+                        hookedGethost = true;
+                    }
+                } else if (matchSendto && (g_cfgLanNicFix || g_cfgLanExtRule) && !hookedSendto) {
+                    DWORD oldProt;
+                    if (VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), PAGE_READWRITE, &oldProt)) {
+                        g_origSendto = (PFN_sendto)ft[i].u1.Function;
+                        InterlockedExchange((volatile LONG*)&ft[i].u1.Function, (LONG)(DWORD)&HookedSendto);
+                        VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), oldProt, &oldProt);
+                        hookedSendto = true;
+                    }
+                } else if (matchRecvfrom && g_cfgLanExtRule && !hookedRecvfrom) {
+                    DWORD oldProt;
+                    if (VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), PAGE_READWRITE, &oldProt)) {
+                        g_origRecvfrom = (PFN_recvfrom)ft[i].u1.Function;
+                        InterlockedExchange((volatile LONG*)&ft[i].u1.Function, (LONG)(DWORD)&HookedRecvfrom);
+                        VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), oldProt, &oldProt);
+                        hookedRecvfrom = true;
+                    }
+                } else if (matchBind && g_cfgLanNicFix && !hookedBind) {
+                    DWORD oldProt;
+                    if (VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), PAGE_READWRITE, &oldProt)) {
+                        g_origBind = (PFN_bind)ft[i].u1.Function;
+                        InterlockedExchange((volatile LONG*)&ft[i].u1.Function, (LONG)(DWORD)&HookedBind);
+                        VirtualProtect(&ft[i].u1.Function, sizeof(DWORD), oldProt, &oldProt);
+                        hookedBind = true;
+                    }
                 }
             }
         }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("InstallLanNicFix: IAT walk exception 0x%08X", GetExceptionCode());
     }
 
     EnterCriticalSection(&g_lanLock);
@@ -6088,6 +6223,7 @@ static void InstallAudioNullFix(BYTE* exe)
 static const GameBuildAddrs* SelectGameBuild(BYTE* exe, DWORD* stampOut)
 {
     DWORD stamp = 0;
+    bool peValid = false;
     if (stampOut) *stampOut = 0;
     if (exe != (BYTE*)0x00400000) {
         return NULL;
@@ -6098,14 +6234,20 @@ static const GameBuildAddrs* SelectGameBuild(BYTE* exe, DWORD* stampOut)
             dos->e_magic == IMAGE_DOS_SIGNATURE &&
             dos->e_lfanew >= 0 && dos->e_lfanew <= 0x10000) {
             IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(exe + dos->e_lfanew);
-            if (RangeReadable((DWORD)nt, sizeof(IMAGE_NT_HEADERS)) && nt->Signature == IMAGE_NT_SIGNATURE) {
+            if (RangeReadable((DWORD)nt, sizeof(IMAGE_NT_HEADERS)) &&
+                nt->Signature == IMAGE_NT_SIGNATURE &&
+                nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
+                nt->OptionalHeader.ImageBase == 0x00400000) {
                 stamp = nt->FileHeader.TimeDateStamp;
+                peValid = true;
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         stamp = 0;
+        peValid = false;
     }
     if (stampOut) *stampOut = stamp;
+    if (!peValid) return NULL;
 
     if (stamp == kSteamAddrs.timeDateStamp) return &kSteamAddrs;
     if (stamp == kRetailAddrs.timeDateStamp) return &kRetailAddrs;
@@ -6169,10 +6311,12 @@ static DWORD WINAPI InstallerThread(LPVOID)
     }
 
     BYTE* exe = (BYTE*)GetModuleHandleA(NULL);
-    if (GetExeCodeRange(exe, &g_exeTextLo, &g_exeTextHi)) {
-        Log("PE code range: 0x%08X..0x%08X", g_exeTextLo, g_exeTextHi);
+    DWORD exeLo = 0, exeHi = 0;
+    if (InitExeCodeSections(exe, &exeLo, &exeHi)) {
+        Log("PE code sections: %d exec section(s), span 0x%08X..0x%08X", g_exeCodeCount, exeLo, exeHi);
     } else {
-        Log("PE code range: failed to resolve (SetNext guard will fail-closed)");
+        InterlockedCompareExchange(&g_exeCodeInited, -1, 0);
+        Log("PE code sections: failed to resolve (SetNext guard will fail-closed)");
     }
 
     DWORD peStamp = 0;
