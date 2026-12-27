@@ -64,6 +64,7 @@ static int g_cfgHashOpt = 1;
 static int g_cfgSapPairOpt = 1;
 static int g_cfgAllocBinOpt = 1;
 static int g_cfgPfOverlapOpt = 1;
+static int g_cfgAStarOpt = 1;
 static int g_cfgLanNicFix = 1;
 static int g_cfgLanFilterVirtual = 1;
 static char g_cfgLanBindIP[64] = {0};
@@ -140,6 +141,9 @@ struct GameBuildAddrs {
     DWORD objKindOfRva;
     DWORD objStatusRva;
     DWORD objFilterRva;
+    DWORD astarOpenClearRva;
+    DWORD astarClosedClearRva;
+    DWORD pfQueueContainsRva;
 };
 
 static const GameBuildAddrs kRetailAddrs = {
@@ -154,7 +158,8 @@ static const GameBuildAddrs kRetailAddrs = {
     0x294DE0u, 0x298520u, 0x2A4430u, 0x2ADA80u, 0x2ADB10u, 0x294C80u,
     0x293000u, 0x28EC39u,
     0x598010u, 0x5980E0u, 0x5982B0u, 0x5985E0u, 0x597D60u, 0x598330u,
-    0x0DC740u, 0x0D9280u, 0x0E39C0u
+    0x0DC740u, 0x0D9280u, 0x0E39C0u,
+    0x2969D0u, 0x28AA20u, 0x28D340u
 };
 
 static const GameBuildAddrs kSteamAddrs = {
@@ -169,7 +174,8 @@ static const GameBuildAddrs kSteamAddrs = {
     0x2D3770u, 0x2D6F00u, 0x2E2DC0u, 0x2EC410u, 0x2EC4A0u, 0x2D3610u,
     0x2D19D0u, 0x2CD689u,
     0x7292A0u, 0x729370u, 0x729540u, 0x729870u, 0x728FF0u, 0x7295C0u,
-    0x11E0F0u, 0x11B060u, 0x1253F0u
+    0x11E0F0u, 0x11B060u, 0x1253F0u,
+    0u, 0u, 0u
 };
 
 static const GameBuildAddrs* g_addr = NULL;
@@ -235,6 +241,7 @@ static void LoadConfig()
     g_cfgSapPairOpt         = GetPrivateProfileIntA("RA3Fix", "SapPairOpt", 1, ini);
     g_cfgAllocBinOpt        = GetPrivateProfileIntA("RA3Fix", "AllocBinOpt", 1, ini);
     g_cfgPfOverlapOpt       = GetPrivateProfileIntA("RA3Fix", "PfOverlapOpt", 1, ini);
+    g_cfgAStarOpt           = GetPrivateProfileIntA("RA3Fix", "AStarOpt", 1, ini);
     g_cfgLanNicFix          = GetPrivateProfileIntA("RA3Fix", "LanNicFix", 1, ini);
     g_cfgLanFilterVirtual   = GetPrivateProfileIntA("RA3Fix", "LanFilterVirtual", 1, ini);
     GetPrivateProfileStringA("RA3Fix", "LanBindIP", "", g_cfgLanBindIP, sizeof(g_cfgLanBindIP), ini);
@@ -2778,28 +2785,43 @@ struct PfOverlapCtx {
 };
 
 struct __declspec(align(64)) PfMemoEntry {
-    volatile DWORD gen; // 0 = empty; always odd when populated
+    volatile DWORD gen; // 0 = empty; always odd when populated (global gen)
     DWORD gridPtr;
     BYTE  found;
     BYTE  pad0[3];
-    DWORD pad1;
+    DWORD chunkGen0;
     // 16-byte aligned 8-DWORD key: [cx, cy, sx, sy, angleBits, layer, ownerLayer, otherObj]
     DWORD key[8];
-    DWORD pad2[4];
+    DWORD chunkGen1;
+    DWORD chunkGen2;
+    DWORD chunkGen3;
+    DWORD pad2;
 };
 typedef char PfMemoEntry_SizeCheck[(sizeof(PfMemoEntry) == 64) ? 1 : -1];
 
 static const DWORD PF_MEMO_SIZE = 16384; // 1 MB, 64B cache-line aligned (zero line straddling, identical eviction to v4.3)
 static PfMemoEntry g_pfMemoTable[PF_MEMO_SIZE];
+static volatile DWORD g_pfChunkGen[4096]; // 64x64 chunks of 16x16 cells (16 KB, L1d-resident)
+static DWORD g_pfAddObjRetAddr = 0;       // Retail 0x006A789F (sole caller of CellNodeAlloc)
+static bool  g_pfChunkEnabled  = false;
+
+static __forceinline DWORD PfChunkIndex(int cx, int cy)
+{
+    return (((DWORD)(cy >> 4) & 63u) << 6) | ((DWORD)(cx >> 4) & 63u);
+}
 
 typedef void (__cdecl *PFN_CheckGoalOverlap)(
     const DWORD* center, const DWORD* shape, DWORD angleBits, DWORD layer, PfOverlapCtx* ctx);
+typedef void (__thiscall *PFN_RemoveObjFromCells)(void* thisObj, void* cellRecord);
+typedef BYTE (__thiscall *PFN_SetCellType)(void* gridCell, DWORD arg1);
+typedef BYTE (__thiscall *PFN_UpdateCellType)(void* gridCell, DWORD arg1, DWORD arg2, DWORD arg3);
+typedef BYTE (__thiscall *PFN_ClearCellType)(void* gridCell, DWORD arg1);
 static PFN_CheckGoalOverlap g_origCheckGoalOverlap = NULL;
 static void* g_origCellNodeAlloc = NULL;
-static void* g_origRemoveObjFromCells = NULL;
-static void* g_origSetCellType = NULL;
-static void* g_origUpdateCellType = NULL;
-static void* g_origClearCellType = NULL;
+static PFN_RemoveObjFromCells g_origRemoveObjFromCells = NULL;
+static PFN_SetCellType g_origSetCellType = NULL;
+static PFN_UpdateCellType g_origUpdateCellType = NULL;
+static PFN_ClearCellType g_origClearCellType = NULL;
 static void* g_origDirtyRegionRebuild = NULL;
 static void* g_origSubgridRebuild = NULL;
 static void* g_origSubgridDescRebuild = NULL;
@@ -2811,12 +2833,33 @@ static void* g_origGridTeardown = NULL;
 static void __declspec(naked) HookedCellNodeAlloc()
 {
     __asm {
+        mov  eax, dword ptr [esp]
+        cmp  eax, dword ptr [g_pfAddObjRetAddr]
+        jne  L_alloc_global
+        test esi, esi
+        jz   L_alloc_global
+        mov  eax, dword ptr [esi]
+        test eax, eax
+        jz   L_alloc_global
+        push edx
+        mov  edx, dword ptr [eax + 4]
+        mov  eax, dword ptr [eax]
+        sar  edx, 4
+        sar  eax, 4
+        and  edx, 63
+        and  eax, 63
+        shl  edx, 6
+        or   eax, edx
+        lock add dword ptr [g_pfChunkGen + eax*4], 2
+        pop  edx
+        jmp  dword ptr [g_origCellNodeAlloc]
+    L_alloc_global:
         lock add dword ptr [g_pfCellGen], 2
-        jmp dword ptr [g_origCellNodeAlloc]
+        jmp  dword ptr [g_origCellNodeAlloc]
     }
 }
 
-static void __declspec(naked) HookedRemoveObjFromCells()
+static void __declspec(naked) HookedRemoveObjFromCellsGlobal()
 {
     __asm {
         lock add dword ptr [g_pfCellGen], 2
@@ -2824,7 +2867,7 @@ static void __declspec(naked) HookedRemoveObjFromCells()
     }
 }
 
-static void __declspec(naked) HookedSetCellType()
+static void __declspec(naked) HookedSetCellTypeGlobal()
 {
     __asm {
         lock add dword ptr [g_pfCellGen], 2
@@ -2832,7 +2875,7 @@ static void __declspec(naked) HookedSetCellType()
     }
 }
 
-static void __declspec(naked) HookedUpdateCellType()
+static void __declspec(naked) HookedUpdateCellTypeGlobal()
 {
     __asm {
         lock add dword ptr [g_pfCellGen], 2
@@ -2840,12 +2883,143 @@ static void __declspec(naked) HookedUpdateCellType()
     }
 }
 
-static void __declspec(naked) HookedClearCellType()
+static void __declspec(naked) HookedClearCellTypeGlobal()
 {
     __asm {
         lock add dword ptr [g_pfCellGen], 2
         jmp dword ptr [g_origClearCellType]
     }
+}
+
+static void __fastcall HookedRemoveObjFromCells(void* thisObj, void* /*edx*/, void* cellRecord)
+{
+    if (g_pfChunkEnabled && thisObj && cellRecord) {
+        const BYTE* rec = (const BYTE*)cellRecord;
+        void* gridCell = *(void* const*)(rec + 0x18);
+        if (gridCell) {
+            DWORD objId    = *(const DWORD*)thisObj;
+            DWORD layerIdx = *(const DWORD*)(rec + 0x10);
+            if (layerIdx >= 5u) {
+                InterlockedExchangeAdd((volatile LONG*)&g_pfCellGen, 2);
+            } else {
+                int steps = 0;
+                while (gridCell) {
+                    if (++steps > 256) {
+                        InterlockedExchangeAdd((volatile LONG*)&g_pfCellGen, 2);
+                        break;
+                    }
+                    const BYTE* occList = *(const BYTE* const*)gridCell;
+                    if (!occList) break; // matches 0x6982E4: je 0x698456
+                    int cx = *(const int*)(occList + 0x00);
+                    int cy = *(const int*)(occList + 0x04);
+                    DWORD cidx = PfChunkIndex(cx, cy);
+                    InterlockedExchangeAdd((volatile LONG*)&g_pfChunkGen[cidx], 2);
+
+                    const BYTE* node = *(const BYTE* const*)(occList + layerIdx * 4 + 0x0C);
+                    int innerSteps = 0;
+                    while (node && *(const DWORD*)(node + 8) != objId) {
+                        if (++innerSteps > 4096) {
+                            node = NULL;
+                            break;
+                        }
+                        node = *(const BYTE* const*)node;
+                    }
+                    if (!node) {
+                        // Rare fallback (0x698467): full 5-layer ClearCellsRange or loop-cap safety
+                        InterlockedExchangeAdd((volatile LONG*)&g_pfCellGen, 2);
+                        break;
+                    }
+                    gridCell = *(void* const*)(node + 4);
+                }
+            }
+        }
+    } else {
+        InterlockedExchangeAdd((volatile LONG*)&g_pfCellGen, 2);
+    }
+    g_origRemoveObjFromCells(thisObj, cellRecord);
+}
+
+static __forceinline void PfBumpGridCellOrGlobal(
+    const BYTE* occBefore, int cxBefore, int cyBefore, const void* gridCell)
+{
+    const BYTE* occAfter = *(const BYTE* const*)gridCell;
+    bool bumped = false;
+    if (occBefore) {
+        InterlockedExchangeAdd((volatile LONG*)&g_pfChunkGen[PfChunkIndex(cxBefore, cyBefore)], 2);
+        bumped = true;
+    }
+    if (occAfter && occAfter != occBefore) {
+        int cx = *(const int*)(occAfter + 0x00);
+        int cy = *(const int*)(occAfter + 0x04);
+        InterlockedExchangeAdd((volatile LONG*)&g_pfChunkGen[PfChunkIndex(cx, cy)], 2);
+        bumped = true;
+    }
+    if (!bumped) {
+        InterlockedExchangeAdd((volatile LONG*)&g_pfCellGen, 2);
+    }
+}
+
+static BYTE __fastcall HookedSetCellType(void* gridCell, void* /*edx*/, DWORD arg1)
+{
+    if (!g_pfChunkEnabled || !gridCell) {
+        InterlockedExchangeAdd((volatile LONG*)&g_pfCellGen, 2);
+        return g_origSetCellType(gridCell, arg1);
+    }
+    const BYTE* occBefore = *(const BYTE* const*)gridCell;
+    DWORD oldFlags = *(const DWORD*)((const BYTE*)gridCell + 0x0C);
+    int cx = 0, cy = 0;
+    if (occBefore) {
+        cx = *(const int*)(occBefore + 0x00);
+        cy = *(const int*)(occBefore + 0x04);
+    }
+    BYTE changed = g_origSetCellType(gridCell, arg1);
+    if (changed || *(const DWORD*)((const BYTE*)gridCell + 0x0C) != oldFlags ||
+        *(const BYTE* const*)gridCell != occBefore) {
+        PfBumpGridCellOrGlobal(occBefore, cx, cy, gridCell);
+    }
+    return changed;
+}
+
+static BYTE __fastcall HookedUpdateCellType(void* gridCell, void* /*edx*/, DWORD arg1, DWORD arg2, DWORD arg3)
+{
+    if (!g_pfChunkEnabled || !gridCell) {
+        InterlockedExchangeAdd((volatile LONG*)&g_pfCellGen, 2);
+        return g_origUpdateCellType(gridCell, arg1, arg2, arg3);
+    }
+    const BYTE* occBefore = *(const BYTE* const*)gridCell;
+    DWORD oldFlags = *(const DWORD*)((const BYTE*)gridCell + 0x0C);
+    int cx = 0, cy = 0;
+    if (occBefore) {
+        cx = *(const int*)(occBefore + 0x00);
+        cy = *(const int*)(occBefore + 0x04);
+    }
+    BYTE changed = g_origUpdateCellType(gridCell, arg1, arg2, arg3);
+    if (changed || *(const DWORD*)((const BYTE*)gridCell + 0x0C) != oldFlags ||
+        *(const BYTE* const*)gridCell != occBefore) {
+        PfBumpGridCellOrGlobal(occBefore, cx, cy, gridCell);
+    }
+    return changed;
+}
+
+static BYTE __fastcall HookedClearCellType(void* gridCell, void* /*edx*/, DWORD arg1)
+{
+    if (!g_pfChunkEnabled || !gridCell) {
+        InterlockedExchangeAdd((volatile LONG*)&g_pfCellGen, 2);
+        return g_origClearCellType(gridCell, arg1);
+    }
+    const BYTE* occBefore = *(const BYTE* const*)gridCell;
+    DWORD oldFlags = *(const DWORD*)((const BYTE*)gridCell + 0x0C);
+    int cx = 0, cy = 0;
+    if (occBefore) {
+        cx = *(const int*)(occBefore + 0x00);
+        cy = *(const int*)(occBefore + 0x04);
+    }
+    BYTE changed = g_origClearCellType(gridCell, arg1);
+    if (changed || *(const DWORD*)((const BYTE*)gridCell + 0x0C) != oldFlags ||
+        *(const BYTE* const*)gridCell != occBefore) {
+        PfBumpGridCellOrGlobal(occBefore, cx, cy, gridCell);
+    }
+    return changed;
 }
 
 static void __declspec(naked) HookedDirtyRegionRebuild()
@@ -2914,12 +3088,61 @@ static void __cdecl HookedCheckGoalOverlap(
         return;
     }
 
-    DWORD gen        = g_pfCellGen;
-    DWORD gridPtr    = (DWORD)grid;
     DWORD cx         = center[0];
     DWORD cy         = center[1];
     DWORD sx         = shape[0];
     DWORD sy         = shape[1];
+    int   icx        = (int)cx;
+    int   icy        = (int)cy;
+    int   isx        = (int)sx;
+    int   isy        = (int)sy;
+
+    DWORD idx00 = 0, idx10 = 0, idx01 = 0, idx11 = 0;
+    DWORD g00 = 0, g10 = 0, g01 = 0, g11 = 0;
+    bool  singleChunk = true;
+
+    if (g_pfChunkEnabled) {
+        if (isx <= 0 || isy <= 0 || isx > 32 || isy > 32) {
+            // Invalid or giant footprint (>32 cells): bypass cache for 100% exactness & overflow safety
+            g_origCheckGoalOverlap(center, shape, angleBits, layer, ctx);
+            return;
+        }
+        long long cx0, cx1, cy0, cy1;
+        if (isx == 1 && isy == 1) {
+            cx0 = cx1 = ((long long)icx) >> 4;
+            cy0 = cy1 = ((long long)icy) >> 4;
+        } else {
+            // Conservative bounding radius for both axis-aligned and rotated shapes:
+            // max(|sin|*sx/2 + |cos|*sy/2) <= (sx + sy)/2, +1 cell margin for rasterizer/truncation
+            long long r = ((long long)(isx + isy) >> 1) + 1;
+            cx0 = ((long long)icx - r) >> 4;
+            cx1 = ((long long)icx + r) >> 4;
+            cy0 = ((long long)icy - r) >> 4;
+            cy1 = ((long long)icy + r) >> 4;
+            if ((cx1 - cx0) > 1 || (cy1 - cy0) > 1) {
+                // Giant footprint (>16 cells across): bypass cache for 100% exactness
+                g_origCheckGoalOverlap(center, shape, angleBits, layer, ctx);
+                return;
+            }
+        }
+        idx00 = (((DWORD)(cy0 & 63)) << 6) | (DWORD)(cx0 & 63);
+        if (cx0 == cx1 && cy0 == cy1) {
+            idx10 = idx01 = idx11 = idx00;
+            g00 = g10 = g01 = g11 = g_pfChunkGen[idx00];
+        } else {
+            singleChunk = false;
+            idx10 = (((DWORD)(cy0 & 63)) << 6) | (DWORD)(cx1 & 63);
+            idx01 = (((DWORD)(cy1 & 63)) << 6) | (DWORD)(cx0 & 63);
+            idx11 = (((DWORD)(cy1 & 63)) << 6) | (DWORD)(cx1 & 63);
+            g00 = g_pfChunkGen[idx00];
+            g10 = g_pfChunkGen[idx10];
+            g01 = g_pfChunkGen[idx01];
+            g11 = g_pfChunkGen[idx11];
+        }
+    }
+
+    DWORD gen        = g_pfCellGen;
+    DWORD gridPtr    = (DWORD)grid;
     DWORD ownerLayer = *(const DWORD*)((const BYTE*)ctx->ownerObj + 0x454);
     DWORD otherObj   = ctx->otherObj;
 
@@ -2931,14 +3154,19 @@ static void __cdecl HookedCheckGoalOverlap(
     h ^= h >> 13;
 
     PfMemoEntry& e = g_pfMemoTable[h & (PF_MEMO_SIZE - 1)];
-    if (e.gen == gen && e.gridPtr == gridPtr) {
+    if (e.gen == gen && e.gridPtr == gridPtr &&
+        e.chunkGen0 == g00 && e.chunkGen1 == g10 &&
+        e.chunkGen2 == g01 && e.chunkGen3 == g11) {
         __m128i k0 = _mm_set_epi32((int)sy, (int)sx, (int)cy, (int)cx);
         __m128i k1 = _mm_set_epi32((int)otherObj, (int)ownerLayer, (int)layer, (int)angleBits);
         __m128i d0 = _mm_xor_si128(_mm_load_si128((const __m128i*)&e.key[0]), k0);
         __m128i d1 = _mm_xor_si128(_mm_load_si128((const __m128i*)&e.key[4]), k1);
         __m128i diff = _mm_or_si128(d0, d1);
         if (_mm_movemask_epi8(_mm_cmpeq_epi32(diff, _mm_setzero_si128())) == 0xFFFF &&
-            g_pfCellGen == gen) {
+            g_pfCellGen == gen &&
+            (!g_pfChunkEnabled || (singleChunk ? (g_pfChunkGen[idx00] == g00)
+                : (g_pfChunkGen[idx00] == g00 && g_pfChunkGen[idx10] == g10 &&
+                   g_pfChunkGen[idx01] == g01 && g_pfChunkGen[idx11] == g11)))) {
             g_pfMemoHits++;
             if (e.found) ctx->found = 1;
             return;
@@ -2952,19 +3180,26 @@ static void __cdecl HookedCheckGoalOverlap(
     BYTE resFound = ctx->found;
     if (prevFound) ctx->found = 1;
 
-    if (g_pfCellGen == gen) {
-        e.gen     = 0;
-        e.gridPtr = gridPtr;
-        e.key[0]  = cx;
-        e.key[1]  = cy;
-        e.key[2]  = sx;
-        e.key[3]  = sy;
-        e.key[4]  = angleBits;
-        e.key[5]  = layer;
-        e.key[6]  = ownerLayer;
-        e.key[7]  = otherObj;
-        e.found   = resFound;
-        e.gen     = gen;
+    if (g_pfCellGen == gen &&
+        (!g_pfChunkEnabled || (singleChunk ? (g_pfChunkGen[idx00] == g00)
+            : (g_pfChunkGen[idx00] == g00 && g_pfChunkGen[idx10] == g10 &&
+               g_pfChunkGen[idx01] == g01 && g_pfChunkGen[idx11] == g11)))) {
+        e.gen       = 0;
+        e.gridPtr   = gridPtr;
+        e.chunkGen0 = g00;
+        e.chunkGen1 = g10;
+        e.chunkGen2 = g01;
+        e.chunkGen3 = g11;
+        e.key[0]    = cx;
+        e.key[1]    = cy;
+        e.key[2]    = sx;
+        e.key[3]    = sy;
+        e.key[4]    = angleBits;
+        e.key[5]    = layer;
+        e.key[6]    = ownerLayer;
+        e.key[7]    = otherObj;
+        e.found     = resFound;
+        e.gen       = gen;
     }
 }
 
@@ -3037,12 +3272,31 @@ static void InstallPathfindOverlapOpt(BYTE* exe)
         !RangeReadable((DWORD)(exe + chkRva),     16) || memcmp(exe + chkRva,     expChk,     5) != 0) {
         Log("Feature14A SKIP: PathfindOverlapOpt bytes mismatch");
     } else {
+        // Enable 64x64 per-chunk (16x16 cell) versioning ONLY on Retail when PfOverlapOpt=1
+        // and AddObjToCell callsite bytes match (PfOverlapOpt=2 or Steam uses transparent naked global-gen hooks)
+        static const BYTE expAddObjCall[10] = { 0xB9, 0xB4, 0x3E, 0xCE, 0x00, 0xE8, 0xC1, 0xBA, 0xFE, 0xFF };
+        if (g_addr == &kRetailAddrs &&
+            g_cfgPfOverlapOpt == 1 &&
+            RangeReadable((DWORD)(exe + 0x2A7895), 16) &&
+            memcmp(exe + 0x2A7895, expAddObjCall, 10) == 0) {
+            g_pfAddObjRetAddr = (DWORD)(exe + 0x2A789F);
+            g_pfChunkEnabled  = true;
+        } else {
+            g_pfAddObjRetAddr = 0;
+            g_pfChunkEnabled  = false;
+        }
+
+        void* fnRem     = g_pfChunkEnabled ? (void*)&HookedRemoveObjFromCells : (void*)&HookedRemoveObjFromCellsGlobal;
+        void* fnSetType = g_pfChunkEnabled ? (void*)&HookedSetCellType        : (void*)&HookedSetCellTypeGlobal;
+        void* fnUpdType = g_pfChunkEnabled ? (void*)&HookedUpdateCellType     : (void*)&HookedUpdateCellTypeGlobal;
+        void* fnClrType = g_pfChunkEnabled ? (void*)&HookedClearCellType      : (void*)&HookedClearCellTypeGlobal;
+
         // Install ALL mutator invalidators FIRST so CheckGoalOverlap never sees an unhooked mutator
         if (InstallInlineHook(exe + allocRva,   (void*)&HookedCellNodeAlloc,      7, &g_origCellNodeAlloc) &&
-            InstallInlineHook(exe + remRva,     (void*)&HookedRemoveObjFromCells, 7, &g_origRemoveObjFromCells) &&
-            InstallInlineHook(exe + setTypeRva, (void*)&HookedSetCellType,        5, &g_origSetCellType) &&
-            InstallInlineHook(exe + updTypeRva, (void*)&HookedUpdateCellType,     6, &g_origUpdateCellType) &&
-            InstallInlineHook(exe + clrTypeRva, (void*)&HookedClearCellType,      6, &g_origClearCellType) &&
+            InstallInlineHook(exe + remRva,     fnRem,                            7, (void**)&g_origRemoveObjFromCells) &&
+            InstallInlineHook(exe + setTypeRva, fnSetType,                        5, (void**)&g_origSetCellType) &&
+            InstallInlineHook(exe + updTypeRva, fnUpdType,                        6, (void**)&g_origUpdateCellType) &&
+            InstallInlineHook(exe + clrTypeRva, fnClrType,                        6, (void**)&g_origClearCellType) &&
             InstallInlineHook(exe + dirtyRva,   (void*)&HookedDirtyRegionRebuild, 6, &g_origDirtyRegionRebuild) &&
             InstallInlineHook(exe + subRbdRva,  (void*)&HookedSubgridRebuild,     6, &g_origSubgridRebuild) &&
             InstallInlineHook(exe + descRbdRva, (void*)&HookedSubgridDescRebuild, 7, &g_origSubgridDescRebuild) &&
@@ -3052,8 +3306,8 @@ static void InstallPathfindOverlapOpt(BYTE* exe)
             InstallInlineHook(exe + tearRva,    (void*)&HookedGridTeardown,       7, &g_origGridTeardown) &&
             InstallInlineHook(exe + chkRva,     (void*)&HookedCheckGoalOverlap,   5, (void**)&g_origCheckGoalOverlap)) {
             ok14A = true;
-            Log("Feature14A installed: CheckGoalOverlap memoization @ %p (12 mutators hooked)",
-                exe + chkRva);
+            Log("Feature14A installed: CheckGoalOverlap memoization @ %p (12 mutators hooked, chunked=%d)",
+                exe + chkRva, g_pfChunkEnabled ? 1 : 0);
         } else {
             Log("Feature14A install FAILED");
         }
@@ -3079,6 +3333,135 @@ static void InstallPathfindOverlapOpt(BYTE* exe)
     }
     (void)ok14A;
     (void)ok14B;
+}
+
+// ---------------------------------------------------------------------------
+// Feature 20: AStarOpt (Phase 4C Tier 1, 100% bit-exact, lockstep-safe)
+//   20A: A* Open Clear (Retail RVA 0x2969D0, 11B prologue, patchLen=5)
+//        Replaces O(K log K) pop_heap loop calling 0x0068DE70 with an O(K)
+//        linear pass over [begin, end), coalescing the 7 PathfindCellInfo
+//        reset stores to 5, setting end=begin, and returning cleared count.
+//   20B: A* Closed Clear (Retail RVA 0x28AA20, 8B prologue, patchLen=8)
+//        Register-resident singly-linked list walk (node+0x1C), coalescing
+//        the 7 reset stores to 5 and writing strategy+0xBC=NULL once.
+//   20C: Path_Manager 512-Ring Queue Dedup (Retail RVA 0x28D340, 12B prologue, patchLen=6)
+//        Stateless SSE2 4-way scan over [head, tail) or [head, 512)+[0, tail).
+// ---------------------------------------------------------------------------
+static DWORD __fastcall HookedAStarOpenClear(BYTE* strategy, void* /*edx*/)
+{
+    BYTE** begin = *(BYTE***)(strategy + 0xA8);
+    BYTE** end   = *(BYTE***)(strategy + 0xAC);
+    if (begin == end) return 0;
+    DWORD count = (DWORD)(end - begin);
+    for (BYTE** it = begin; it != end; ++it) {
+        BYTE* n = *it;
+        *(DWORD*)(n + 0x04) = 0;
+        *(DWORD*)(n + 0x08) = 0;
+        *(WORD*)(n + 0x10)  = 0;
+        *(WORD*)(n + 0x14) &= 0x00FEu;
+        *(DWORD*)(n + 0x18) = 0;
+    }
+    *(BYTE***)(strategy + 0xAC) = begin;
+    return count;
+}
+
+static void __fastcall HookedAStarClosedClear(BYTE* strategy, void* /*edx*/)
+{
+    BYTE* n = *(BYTE**)(strategy + 0xBC);
+    if (!n) return;
+    *(BYTE**)(strategy + 0xBC) = NULL;
+    do {
+        BYTE* next = *(BYTE**)(n + 0x1C);
+        *(DWORD*)(n + 0x04) = 0;
+        *(DWORD*)(n + 0x08) = 0;
+        *(WORD*)(n + 0x10)  = 0;
+        *(WORD*)(n + 0x14) &= 0x00FEu;
+        *(DWORD*)(n + 0x18) = 0;
+        *(DWORD*)(n + 0x1C) = 0;
+        n = next;
+    } while (n);
+}
+
+static __forceinline bool PfQueueScanRangeSSE2(const DWORD* buf, DWORD lo, DWORD hi, DWORD target)
+{
+    __m128i needle = _mm_set1_epi32((int)target);
+    DWORD i = lo;
+    while (i + 4u <= hi) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(buf + i));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(v, needle)) != 0) return true;
+        i += 4u;
+    }
+    while (i < hi) {
+        if (buf[i] == target) return true;
+        ++i;
+    }
+    return false;
+}
+
+static BYTE __fastcall HookedPfQueueContains(const BYTE* queue, void* /*edx*/, const DWORD* pVal)
+{
+    DWORD head = *(const DWORD*)(queue + 0x800);
+    DWORD tail = *(const DWORD*)(queue + 0x804);
+    if (head == tail) return 0;
+    DWORD target = *pVal;
+    const DWORD* buf = (const DWORD*)queue;
+    if (head < 512u && tail < 512u) {
+        if (head < tail) {
+            return PfQueueScanRangeSSE2(buf, head, tail, target) ? 1 : 0;
+        }
+        if (PfQueueScanRangeSSE2(buf, head, 512u, target)) return 1;
+        return PfQueueScanRangeSSE2(buf, 0u, tail, target) ? 1 : 0;
+    }
+    DWORD idx = head & 0x1FFu;
+    DWORD tailMasked = tail & 0x1FFu;
+    for (DWORD steps = 0; steps < 512u; ++steps) {
+        if (buf[idx] == target) return 1;
+        idx = (idx == 0x1FFu) ? 0u : (idx + 1u);
+        if (idx == tailMasked) break;
+    }
+    return 0;
+}
+
+static void InstallAStarOpt(BYTE* exe)
+{
+    // 20A: OpenClear (11B prologue check, 5B JMP)
+    if (g_addr->astarOpenClearRva) {
+        BYTE* p = exe + g_addr->astarOpenClearRva;
+        static const BYTE expOpen[11] = { 0x51, 0x53, 0x56, 0x8B, 0xF1, 0x8B, 0x86, 0xA8, 0x00, 0x00, 0x00 };
+        if (!RangeReadable((DWORD)p, 16) || memcmp(p, expOpen, sizeof(expOpen)) != 0) {
+            Log("Feature20A SKIP: OpenClear bytes mismatch at %p", p);
+        } else if (InstallRawJmp(p, (void*)&HookedAStarOpenClear, 5)) {
+            Log("Feature20A installed: AStarOpenClear O(K) @ %p", p);
+        } else {
+            Log("Feature20A install FAILED @ %p", p);
+        }
+    }
+
+    // 20B: ClosedClear (8B prologue check, 8B JMP)
+    if (g_addr->astarClosedClearRva) {
+        BYTE* p = exe + g_addr->astarClosedClearRva;
+        static const BYTE expClosed[8] = { 0x33, 0xD2, 0x39, 0x91, 0xBC, 0x00, 0x00, 0x00 };
+        if (!RangeReadable((DWORD)p, 16) || memcmp(p, expClosed, sizeof(expClosed)) != 0) {
+            Log("Feature20B SKIP: ClosedClear bytes mismatch at %p", p);
+        } else if (InstallRawJmp(p, (void*)&HookedAStarClosedClear, 8)) {
+            Log("Feature20B installed: AStarClosedClear coalesced @ %p", p);
+        } else {
+            Log("Feature20B install FAILED @ %p", p);
+        }
+    }
+
+    // 20C: Path_Manager 512-ring queue dedup (12B prologue check, 6B JMP)
+    if (g_addr->pfQueueContainsRva) {
+        BYTE* p = exe + g_addr->pfQueueContainsRva;
+        static const BYTE expQ[12] = { 0x8B, 0x81, 0x00, 0x08, 0x00, 0x00, 0x8B, 0x91, 0x04, 0x08, 0x00, 0x00 };
+        if (!RangeReadable((DWORD)p, 16) || memcmp(p, expQ, sizeof(expQ)) != 0) {
+            Log("Feature20C SKIP: PfQueueContains bytes mismatch at %p", p);
+        } else if (InstallRawJmp(p, (void*)&HookedPfQueueContains, 6)) {
+            Log("Feature20C installed: PfQueueContains SSE2 @ %p", p);
+        } else {
+            Log("Feature20C install FAILED @ %p", p);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5329,7 +5712,7 @@ static const DWORD ACT_ORIG_BUCKETS  = 0x493u;      // 1,171 original inline buc
 static const DWORD ACT_BUCKET_COUNT  = 1u << 16;    // 65,536 buckets
 static const DWORD ACT_BUCKET_MASK   = (1u << 16) - 1u;
 static const DWORD ACT_NONE          = 0xFFFFFFFFu;
-static const DWORD ACT_MAX_NODES     = 262144u;     // 16 MB reserved (64B * 262144)
+static const DWORD ACT_MAX_NODES     = 524288u;     // 32 MB reserved (64B * 524288, lazily committed)
 static const DWORD ACT_COMMIT_CHUNK  = 4096u;       // 256 KB per commit chunk
 static volatile LONG g_actAllocFailed = 0;
 static volatile LONG g_actFullWarned  = 0;
@@ -5474,25 +5857,46 @@ static ActivePairState* ActCreateStateAndMigrate(void* tbl)
 
     PFN_EngineFree fnFree = (PFN_EngineFree)(g_addr->engineFreeVA);
     void** orig = (void**)tbl;
+
+    // Pre-count existing pairs and commit full capacity BEFORE mutating or freeing the original table
+    DWORD existingCount = 0;
+    for (DWORD b = 0; b < ACT_ORIG_BUCKETS; b++) {
+        BYTE* cur = (BYTE*)orig[b];
+        while (cur) {
+            existingCount++;
+            if (existingCount > ACT_MAX_NODES) {
+                VirtualFree(nodes, 0, MEM_RELEASE);
+                VirtualFree(states, 0, MEM_RELEASE);
+                VirtualFree(st, 0, MEM_RELEASE);
+                return NULL;
+            }
+            cur = *(BYTE**)(cur + 0x30);
+        }
+    }
+    if (existingCount > 0 && !ActEnsureCapacity(st, existingCount)) {
+        VirtualFree(nodes, 0, MEM_RELEASE);
+        VirtualFree(states, 0, MEM_RELEASE);
+        VirtualFree(st, 0, MEM_RELEASE);
+        return NULL;
+    }
+
     for (DWORD b = 0; b < ACT_ORIG_BUCKETS; b++) {
         BYTE* cur = (BYTE*)orig[b];
         if (!cur) continue;
         orig[b] = NULL;
         while (cur) {
             BYTE* nxt = *(BYTE**)(cur + 0x30);
-            if (ActEnsureCapacity(st, st->count + 1u)) {
-                DWORD idx = st->count++;
-                ActivePairNode* dst = &st->nodes[idx];
-                memcpy(dst, cur, 0x2C);
-                DWORD h = ActPairHash(dst->idA, dst->idB);
-                DWORD oldHead = st->buckets[h];
-                dst->prevInHash = ACT_NONE;
-                dst->nextInHash = oldHead;
-                dst->hashBucket = h;
-                if (oldHead != ACT_NONE) st->nodes[oldHead].prevInHash = idx;
-                st->buckets[h] = idx;
-                st->states[idx] = (dst->state <= 2u) ? (BYTE)dst->state : 0u;
-            }
+            DWORD idx = st->count++;
+            ActivePairNode* dst = &st->nodes[idx];
+            memcpy(dst, cur, 0x2C);
+            DWORD h = ActPairHash(dst->idA, dst->idB);
+            DWORD oldHead = st->buckets[h];
+            dst->prevInHash = ACT_NONE;
+            dst->nextInHash = oldHead;
+            dst->hashBucket = h;
+            if (oldHead != ACT_NONE) st->nodes[oldHead].prevInHash = idx;
+            st->buckets[h] = idx;
+            st->states[idx] = (dst->state <= 2u) ? (BYTE)dst->state : 0u;
             fnFree(cur);
             cur = nxt;
         }
@@ -6753,6 +7157,11 @@ static DWORD WINAPI InstallerThread(LPVOID)
             InstallObjFilterOpt(exe);
         }
 
+        // Feature 20: AStarOpt (Phase 4C Tier 1 bit-exact OpenClear/ClosedClear/QueueDedup)
+        if (g_cfgAStarOpt) {
+            InstallAStarOpt(exe);
+        }
+
         // Feature 9: DesyncLog multiplayer CRC mismatch forensics + CRC ring buffer
         if (g_cfgDesyncLog) {
             InstallDesyncLogHook(exe);
@@ -6785,9 +7194,9 @@ static DWORD WINAPI InstallerThread(LPVOID)
         if (wd) CloseHandle(wd);
     }
 
-    Log("RA3Fix v4.3 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d lanfix=%d lanext=%d actpair=%d objflt=%d audiofix=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
+    Log("RA3Fix v4.3 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d astaropt=%d lanfix=%d lanext=%d actpair=%d objflt=%d audiofix=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
         g_addr ? g_addr->name : "UNKNOWN", exe, g_cfgChainDXVK, g_cfgBindCCD0, g_cfgHighPrio,
-        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
+        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgAStarOpt, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
         g_cfgPerfLog, g_cfgLuaBench, g_cfgAptLog, g_cfgAptCli);
     return 0;
 }

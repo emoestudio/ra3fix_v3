@@ -22,8 +22,10 @@ HashOpt=1
 SapPairOpt=1
 ; 1 = O(1) bounded PPMalloc large-bin link & scan (eliminates 4K LinkChunk freeze)
 AllocBinOpt=1
-; 1 = CheckGoalOverlap memoization (12 mutators) + skip-dup-lookup
+; 1 = CheckGoalOverlap memoization (64x64 per-chunk versioning on Retail when callsite signature matches, auto-fallback to global-gen on Steam/mismatch) + skip-dup-lookup; 2 = force legacy global-gen
 PfOverlapOpt=1
+; 1 = AStarOpt (Retail-only, auto-skipped on Steam; lockstep-safe bit-exact O(K) OpenClear, coalesced ClosedClear, SSE2 512-ring QueueDedup)
+AStarOpt=1
 ; 1 = LAN multi-NIC fix (filters virtual NICs & directs 255.255.255.255 broadcasts to target subnet)
 LanNicFix=1
 ; 1 = hide virtual NICs (WSL/Hyper-V/Tailscale/VMware/VPN) when a physical LAN NIC exists
