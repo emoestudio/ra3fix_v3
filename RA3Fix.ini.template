@@ -1,8 +1,13 @@
 [RA3Fix]
 ; 1 = chain <dll_dir>\d3d9_dxvk.dll if present, 0 = System32 d3d9.dll
 ChainDXVK=1
-; 1 = bind process to CCD0 (0xFFFF) on >=24-thread CPUs (7945HX)
+; 1 = auto-detect CPU topology (<=32 logical CPUs in 1 group):
+;     pins to P-cores on hybrid Intel CPUs, or largest L3 / CCD0 domain on multi-L3 CPUs
+;     (e.g. AMD 7900X/7945HX/7950X/7950X3D/9950X3D); skips pinning on single-L3 CPUs.
 BindCCD0=1
+; Optional manual CPU affinity bitmask (hex like 0xFFFF or 0x0FFF, or decimal);
+; non-zero overrides BindCCD0; 0 or empty = auto (uses BindCCD0).
+AffinityMask=0
 ; 1 = elevate process priority to HIGH_PRIORITY_CLASS
 HighPriority=1
 ; 1 = install StateMachine UAF guard at 0x00609990 & 0x00609B79 (1.12.3444.25830)

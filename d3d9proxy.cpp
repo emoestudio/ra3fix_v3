@@ -49,6 +49,8 @@ static PFN_Direct3DCreate9Ex g_realCreate9Ex = NULL;
 static char g_dllDir[MAX_PATH] = {0};
 static int g_cfgChainDXVK = 1;
 static int g_cfgBindCCD0 = 1;
+static char g_cfgAffinityMaskStr[64] = "0";
+static bool g_cfgAffinityMaskTruncated = false;
 static int g_cfgHighPrio = 1;
 static int g_cfgEnableSMFix = 1;
 static int g_cfgPerfLog = 0;
@@ -216,6 +218,10 @@ static void LoadConfig()
     FmtBuf(ini, sizeof(ini), "%sRA3Fix.ini", g_dllDir);
     g_cfgChainDXVK          = GetPrivateProfileIntA("RA3Fix", "ChainDXVK", 1, ini);
     g_cfgBindCCD0           = GetPrivateProfileIntA("RA3Fix", "BindCCD0", 1, ini);
+    {
+        DWORD affLen = GetPrivateProfileStringA("RA3Fix", "AffinityMask", "0", g_cfgAffinityMaskStr, sizeof(g_cfgAffinityMaskStr), ini);
+        g_cfgAffinityMaskTruncated = (affLen >= sizeof(g_cfgAffinityMaskStr) - 1);
+    }
     g_cfgHighPrio           = GetPrivateProfileIntA("RA3Fix", "HighPriority", 1, ini);
     g_cfgEnableSMFix        = GetPrivateProfileIntA("RA3Fix", "EnableSMFix", 1, ini);
     g_cfgPerfLog            = GetPrivateProfileIntA("RA3Fix", "PerfLog", 0, ini);
@@ -6332,6 +6338,302 @@ static bool IsTargetGameExe()
     return (lstrcmpiA(name, "ra3_1.12.game") == 0);
 }
 
+static bool ParseAffinityMaskStr(const char* s, DWORD_PTR* outMask)
+{
+    if (!s || !outMask) return false;
+    while (*s == ' ' || *s == '\t') ++s;
+    if (*s == '\0' || *s == ';') {
+        *outMask = 0;
+        return true;
+    }
+    unsigned __int64 acc = 0;
+    int digits = 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        s += 2;
+        while (*s) {
+            unsigned int d;
+            if (*s >= '0' && *s <= '9') d = (unsigned int)(*s - '0');
+            else if (*s >= 'a' && *s <= 'f') d = (unsigned int)(*s - 'a' + 10);
+            else if (*s >= 'A' && *s <= 'F') d = (unsigned int)(*s - 'A' + 10);
+            else break;
+            if (acc > 0xFFFFFFFFULL / 16ULL) return false;
+            acc = (acc << 4) | d;
+            ++digits;
+            ++s;
+        }
+    } else {
+        while (*s >= '0' && *s <= '9') {
+            unsigned int d = (unsigned int)(*s - '0');
+            if (acc > (0xFFFFFFFFULL - d) / 10ULL) return false;
+            acc = acc * 10ULL + d;
+            ++digits;
+            ++s;
+        }
+    }
+    if (digits == 0) return false;
+    while (*s == ' ' || *s == '\t') ++s;
+    if (*s != '\0' && *s != ';') return false;
+    *outMask = (DWORD_PTR)(DWORD)acc;
+    return true;
+}
+
+static void ApplyCpuAffinity()
+{
+    DWORD_PTR procMask = 0, sysMask = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) || procMask == 0) {
+        Log("Affinity: GetProcessAffinityMask failed (err=%lu), skipping.", GetLastError());
+        return;
+    }
+
+    if (g_cfgAffinityMaskTruncated) {
+        Log("Affinity: AffinityMask in RA3Fix.ini exceeded %u chars (truncated), skipping affinity pinning.",
+            (unsigned)(sizeof(g_cfgAffinityMaskStr) - 1));
+        return;
+    }
+
+    DWORD_PTR manualMask = 0;
+    if (!ParseAffinityMaskStr(g_cfgAffinityMaskStr, &manualMask)) {
+        Log("Affinity: invalid AffinityMask='%s', skipping affinity pinning.", g_cfgAffinityMaskStr);
+        return;
+    }
+
+    if (manualMask != 0) {
+        DWORD_PTR target = manualMask & procMask;
+        if (target == 0) {
+            Log("Affinity: manual AffinityMask=0x%08lX has no overlap with procMask=0x%08lX, skipping.",
+                (unsigned long)manualMask, (unsigned long)procMask);
+            return;
+        }
+        BOOL ok = SetProcessAffinityMask(GetCurrentProcess(), target);
+        Log("Manual AffinityMask=0x%08lX (applied=0x%08lX, procMask=0x%08lX) ok=%d",
+            (unsigned long)manualMask, (unsigned long)target, (unsigned long)procMask, ok ? 1 : 0);
+        return;
+    }
+
+    if (!g_cfgBindCCD0) {
+        return;
+    }
+
+    typedef BOOL (WINAPI *PFN_GLPIEx)(LOGICAL_PROCESSOR_RELATIONSHIP, PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, PDWORD);
+    typedef BOOL (WINAPI *PFN_GPGA)(HANDLE, PUSHORT, PUSHORT);
+    HMODULE hK32 = GetModuleHandleA("kernel32.dll");
+    PFN_GLPIEx pGLPIEx = hK32 ? (PFN_GLPIEx)GetProcAddress(hK32, "GetLogicalProcessorInformationEx") : NULL;
+    PFN_GPGA   pGPGA   = hK32 ? (PFN_GPGA)GetProcAddress(hK32, "GetProcessGroupAffinity") : NULL;
+    if (!pGLPIEx || !pGPGA) {
+        Log("Auto BindCCD0: topology APIs unavailable, leaving OS scheduling.");
+        return;
+    }
+
+    // Verify process is in single Group 0 (prevent cross-group mask mismatch)
+    {
+        USHORT grpCount = 16;
+        USHORT groups[16] = {0};
+        if (!pGPGA(GetCurrentProcess(), &grpCount, groups) || grpCount != 1 || groups[0] != 0) {
+            Log("Auto BindCCD0: process group affinity unsupported (count=%u, grp0=%u), leaving OS scheduling.",
+                (unsigned)grpCount, (unsigned)groups[0]);
+            return;
+        }
+    }
+
+    const DWORD kHdrSize = (DWORD)FIELD_OFFSET(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor);
+    const DWORD kMaxBuf  = 4u * 1024u * 1024u;
+
+    // Step 0: Verify single processor group with <= 32 active logical processors.
+    // Under 32-bit WOW64, >32 LPs in a group fold bits 32..63 into 0..31 and cannot be pinned cleanly via 32-bit masks.
+    DWORD activeCpus = 0;
+    {
+        DWORD bufLen = 0;
+        bool groupOk = false;
+        if (!pGLPIEx(RelationGroup, NULL, &bufLen) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && bufLen > 0 && bufLen <= kMaxBuf) {
+            BYTE* buf = (BYTE*)HeapAlloc(GetProcessHeap(), 0, bufLen);
+            if (buf) {
+                if (pGLPIEx(RelationGroup, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &bufLen)) {
+                    const DWORD minGrpSize = (DWORD)(FIELD_OFFSET(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Group.GroupInfo) + sizeof(PROCESSOR_GROUP_INFO));
+                    bool valid = true;
+                    bool found = false;
+                    DWORD off = 0;
+                    for (; off + kHdrSize <= bufLen; ) {
+                        PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX info = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+                        if (info->Size < kHdrSize || info->Size > bufLen - off) { valid = false; break; }
+                        if (info->Relationship == RelationGroup) {
+                            if (info->Size < minGrpSize) { valid = false; break; }
+                            found = true;
+                            if (info->Group.ActiveGroupCount != 1) {
+                                Log("Auto BindCCD0: multi-group CPU (%u groups), leaving OS scheduling.",
+                                    (unsigned)info->Group.ActiveGroupCount);
+                                HeapFree(GetProcessHeap(), 0, buf);
+                                return;
+                            }
+                            activeCpus = (DWORD)info->Group.GroupInfo[0].ActiveProcessorCount;
+                            if (activeCpus == 0 || activeCpus > 32) {
+                                Log("Auto BindCCD0: %u logical CPUs in Group 0 (>32 WOW64 mask limit), leaving OS scheduling.",
+                                    activeCpus);
+                                HeapFree(GetProcessHeap(), 0, buf);
+                                return;
+                            }
+                            groupOk = true;
+                        }
+                        off += info->Size;
+                    }
+                    if (!valid || !found || off != bufLen) groupOk = false;
+                }
+                HeapFree(GetProcessHeap(), 0, buf);
+            }
+        }
+        if (!groupOk) {
+            Log("Auto BindCCD0: RelationGroup topology check failed, leaving OS scheduling.");
+            return;
+        }
+    }
+
+    DWORD_PTR autoMask = 0;
+    const char* reason = NULL;
+    DWORD chosenL3KB = 0;
+    bool topologyKnown = false;
+    bool coreTopologyValid = false;
+
+    // Step 1: Detect hybrid CPUs (e.g. Intel 12th/13th/14th Gen / Core Ultra P+E cores)
+    {
+        DWORD bufLen = 0;
+        if (!pGLPIEx(RelationProcessorCore, NULL, &bufLen) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && bufLen > 0 && bufLen <= kMaxBuf) {
+            BYTE* buf = (BYTE*)HeapAlloc(GetProcessHeap(), 0, bufLen);
+            if (buf) {
+                if (pGLPIEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &bufLen)) {
+                    const DWORD minProcSize = (DWORD)(FIELD_OFFSET(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor.GroupMask) + sizeof(GROUP_AFFINITY));
+                    BYTE minEff = 255, maxEff = 0;
+                    DWORD coreCount = 0;
+                    bool valid = true;
+                    DWORD off = 0;
+                    for (; off + kHdrSize <= bufLen; ) {
+                        PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX info = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+                        if (info->Size < kHdrSize || info->Size > bufLen - off) { valid = false; break; }
+                        if (info->Relationship == RelationProcessorCore) {
+                            if (info->Size < minProcSize || info->Processor.GroupCount != 1) { valid = false; break; }
+                            if (info->Processor.GroupMask[0].Group == 0) {
+                                BYTE eff = info->Processor.EfficiencyClass;
+                                if (eff < minEff) minEff = eff;
+                                if (eff > maxEff) maxEff = eff;
+                                ++coreCount;
+                            }
+                        }
+                        off += info->Size;
+                    }
+                    if (valid && off == bufLen && coreCount > 0) {
+                        coreTopologyValid = true;
+                        if (maxEff > minEff) {
+                            DWORD_PTR pMask = 0;
+                            for (DWORD off2 = 0; off2 + kHdrSize <= bufLen; ) {
+                                PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX info = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off2);
+                                if (info->Size < kHdrSize || info->Size > bufLen - off2) break;
+                                if (info->Relationship == RelationProcessorCore &&
+                                    info->Size >= minProcSize &&
+                                    info->Processor.GroupCount == 1 &&
+                                    info->Processor.GroupMask[0].Group == 0 &&
+                                    info->Processor.EfficiencyClass == maxEff) {
+                                    pMask |= (DWORD_PTR)info->Processor.GroupMask[0].Mask;
+                                }
+                                off2 += info->Size;
+                            }
+                            if (pMask != 0) {
+                                autoMask = pMask;
+                                reason = "Hybrid-P-Cores";
+                                topologyKnown = true;
+                            }
+                        }
+                    }
+                }
+                HeapFree(GetProcessHeap(), 0, buf);
+            }
+        }
+    }
+
+    // Step 2: If core topology is valid and uniform (e.g. AMD Ryzen), detect multi-L3 / 3D V-Cache domains
+    if (!topologyKnown && coreTopologyValid) {
+        DWORD bufLen = 0;
+        if (!pGLPIEx(RelationCache, NULL, &bufLen) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && bufLen > 0 && bufLen <= kMaxBuf) {
+            BYTE* buf = (BYTE*)HeapAlloc(GetProcessHeap(), 0, bufLen);
+            if (buf) {
+                if (pGLPIEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &bufLen)) {
+                    const DWORD minCacheSize = (DWORD)(FIELD_OFFSET(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Cache.GroupMask) + sizeof(GROUP_AFFINITY));
+                    struct L3Domain { DWORD_PTR mask; DWORD cacheSize; };
+                    L3Domain l3Domains[32];
+                    int l3Count = 0;
+                    bool valid = true;
+                    DWORD off = 0;
+                    for (; off + kHdrSize <= bufLen; ) {
+                        PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX info = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+                        if (info->Size < kHdrSize || info->Size > bufLen - off) { valid = false; break; }
+                        if (info->Relationship == RelationCache) {
+                            if (info->Size < minCacheSize) { valid = false; break; }
+                            if (info->Cache.Level == 3 &&
+                                (info->Cache.Type == CacheUnified || info->Cache.Type == CacheData) &&
+                                info->Cache.GroupMask.Group == 0) {
+                                DWORD_PTR m = (DWORD_PTR)info->Cache.GroupMask.Mask;
+                                DWORD csz = info->Cache.CacheSize;
+                                if (m != 0) {
+                                    bool dup = false;
+                                    for (int i = 0; i < l3Count; ++i) {
+                                        if (l3Domains[i].mask == m) {
+                                            if (csz > l3Domains[i].cacheSize) l3Domains[i].cacheSize = csz;
+                                            dup = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!dup && l3Count < 32) {
+                                        l3Domains[l3Count].mask = m;
+                                        l3Domains[l3Count].cacheSize = csz;
+                                        ++l3Count;
+                                    }
+                                }
+                            }
+                        }
+                        off += info->Size;
+                    }
+                    if (valid && off == bufLen && l3Count >= 2) {
+                        // Prefer largest L3 domain (e.g. 96 MiB 3D V-Cache CCD on 7950X3D/9950X3D),
+                        // tie-breaking deterministically by lowest logical CPU bit (CCD0).
+                        int bestIdx = 0;
+                        DWORD minCache = l3Domains[0].cacheSize;
+                        for (int i = 1; i < l3Count; ++i) {
+                            if (l3Domains[i].cacheSize < minCache) minCache = l3Domains[i].cacheSize;
+                            if (l3Domains[i].cacheSize > l3Domains[bestIdx].cacheSize) {
+                                bestIdx = i;
+                            } else if (l3Domains[i].cacheSize == l3Domains[bestIdx].cacheSize) {
+                                DWORD_PTR curLow  = l3Domains[i].mask & (0u - l3Domains[i].mask);
+                                DWORD_PTR bestLow = l3Domains[bestIdx].mask & (0u - l3Domains[bestIdx].mask);
+                                if (curLow < bestLow) bestIdx = i;
+                            }
+                        }
+                        autoMask = l3Domains[bestIdx].mask;
+                        chosenL3KB = l3Domains[bestIdx].cacheSize / 1024u;
+                        reason = (l3Domains[bestIdx].cacheSize > minCache) ? "Multi-L3-VCache" : "Multi-L3-CCD0";
+                        topologyKnown = true;
+                    } else if (valid && off == bufLen && l3Count == 1) {
+                        topologyKnown = true;
+                        Log("Auto BindCCD0: single-L3 CPU (l3Mask=0x%08lX, l3KB=%lu, cpus=%u), no pinning needed.",
+                            (unsigned long)l3Domains[0].mask, (unsigned long)(l3Domains[0].cacheSize / 1024u), activeCpus);
+                    }
+                }
+                HeapFree(GetProcessHeap(), 0, buf);
+            }
+        }
+    }
+
+    if (autoMask != 0) {
+        DWORD_PTR target = autoMask & procMask;
+        if (target != 0 && target != procMask) {
+            BOOL ok = SetProcessAffinityMask(GetCurrentProcess(), target);
+            if (chosenL3KB > 0) {
+                Log("Auto BindCCD0 [%s] (mask=0x%08lX, procMask=0x%08lX, cpus=%u, l3KB=%lu) ok=%d",
+                    reason ? reason : "Auto", (unsigned long)target, (unsigned long)procMask, activeCpus, (unsigned long)chosenL3KB, ok ? 1 : 0);
+            } else {
+                Log("Auto BindCCD0 [%s] (mask=0x%08lX, procMask=0x%08lX, cpus=%u) ok=%d",
+                    reason ? reason : "Auto", (unsigned long)target, (unsigned long)procMask, activeCpus, ok ? 1 : 0);
+            }
+        }
+    }
+}
+
 static DWORD WINAPI InstallerThread(LPVOID)
 {
     Sleep(300);
@@ -6341,14 +6643,7 @@ static DWORD WINAPI InstallerThread(LPVOID)
         return 0;
     }
 
-    if (g_cfgBindCCD0) {
-        SYSTEM_INFO si;
-        GetSystemInfo(&si);
-        if (si.dwNumberOfProcessors >= 24) {
-            BOOL ok = SetProcessAffinityMask(GetCurrentProcess(), (DWORD_PTR)0xFFFF);
-            Log("Auto BindCCD0 (0xFFFF, cpus=%u) ok=%d", si.dwNumberOfProcessors, ok ? 1 : 0);
-        }
-    }
+    ApplyCpuAffinity();
     if (g_cfgHighPrio) {
         BOOL ok = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
         Log("Auto HighPriority ok=%d", ok ? 1 : 0);
