@@ -81,6 +81,8 @@ static char g_cfgExtAICheatMult[16] = "-1.0";
 static int g_cfgActivePairOpt = 1;
 static int g_cfgObjFilterOpt = 1;
 static int g_cfgAudioNullFix = 1;
+static int g_cfgTeamUafFix = 1;
+static int g_cfgObjLookupNullFix = 1;
 static int g_cfgDesyncLog = 1;
 static int g_cfgCrashDiag = 1;
 static int g_cfgHangWatchdogSec = 20;
@@ -189,6 +191,7 @@ static const GameBuildAddrs kSteamAddrs = {
 static const GameBuildAddrs* g_addr = NULL;
 static DWORD g_desyncFmtStrVA = 0x00C0D528u;
 static volatile LONG g_audioNullPrevented = 0;
+static volatile LONG g_teamUafPrevented = 0;
 
 static volatile LONG g_setNextSkips = 0;
 static volatile LONG g_smUafPrevented = 0;
@@ -275,6 +278,8 @@ static void LoadConfig()
     g_cfgActivePairOpt      = GetPrivateProfileIntA("RA3Fix", "ActivePairOpt", 1, ini);
     g_cfgObjFilterOpt       = GetPrivateProfileIntA("RA3Fix", "ObjFilterOpt", 1, ini);
     g_cfgAudioNullFix       = GetPrivateProfileIntA("RA3Fix", "AudioNullFix", 1, ini);
+    g_cfgTeamUafFix         = GetPrivateProfileIntA("RA3Fix", "TeamUafFix", 1, ini);
+    g_cfgObjLookupNullFix   = GetPrivateProfileIntA("RA3Fix", "ObjLookupNullFix", 1, ini);
     g_cfgDesyncLog          = GetPrivateProfileIntA("RA3Fix", "DesyncLog", 1, ini);
     g_cfgCrashDiag          = GetPrivateProfileIntA("RA3Fix", "CrashDiag", 1, ini);
     g_cfgHangWatchdogSec    = GetPrivateProfileIntA("RA3Fix", "HangWatchdogSec", 20, ini);
@@ -7022,6 +7027,353 @@ static void InstallAudioNullFix(BYTE* exe)
     }
 }
 
+// ---------------------------------------------------------------------------
+// Feature 23: TeamUafFix (dangling freed Team* guard, Retail + Steam universal)
+//   Fixes crash in Team::has1F8 (Steam 0x0087AC68 / Retail 0x0083CBB8) reading
+//   [0xDDDDDDDD + 0x10] when a deleted Team's freed memory is poisoned with
+//   0xDDDDDDDD instead of zeroed, bypassing Object::getTeam()'s `field_1F8 == 0`
+//   fallback check (Steam 0x0071C72A / Retail 0x006DE1EA).
+//   100% lockstep-safe: only diverges on freed-poison / invalid pointers that
+//   would otherwise immediately raise 0xC0000005.
+// ---------------------------------------------------------------------------
+static __forceinline bool IsBadHeapPtr32(DWORD p)
+{
+    return (p < 0x10000u || p == 0xDDDDDDDDu || p == 0xFEEEFEEEu || p == 0xCDCDCDCDu);
+}
+
+static void TeamUafLog(const char* site, const void* team, DWORD badVal)
+{
+    LONG n = InterlockedIncrement(&g_teamUafPrevented);
+    if (n <= 5 || (n % 100) == 0) {
+        Log("Feature23 TeamUafFix [%s]: prevented dangling Team*=%p (val=0x%08X, #%ld)",
+            site, team, badVal, n);
+    }
+}
+
+static void* __fastcall FallbackDefaultTeam(const BYTE* obj, const BYTE* badTeam, DWORD badVal)
+{
+    TeamUafLog("ObjGetTeam", badTeam, badVal);
+    const BYTE* player = *(const BYTE* const*)(obj + 0x418);
+    if (!player || IsBadHeapPtr32((DWORD)player)) return NULL;
+    return *(void**)(player + 0xAC);
+}
+
+static void* __fastcall HookedObjGetTeam(const BYTE* obj, void* /*edx*/)
+{
+    if (!obj) return NULL;
+    const BYTE* team = *(const BYTE* const*)(obj + 0x414);
+    if (!team) return NULL;
+    if (IsBadHeapPtr32((DWORD)team)) {
+        return FallbackDefaultTeam(obj, team, (DWORD)team);
+    }
+    DWORD f1f8 = *(const DWORD*)(team + 0x1F8);
+    if (f1f8 == 0u) {
+        // Exact original fallback: m_controllingPlayer->getDefaultTeam()
+        const BYTE* player = *(const BYTE* const*)(obj + 0x418);
+        if (!player || IsBadHeapPtr32((DWORD)player)) return NULL;
+        return *(void**)(player + 0xAC);
+    }
+    if (IsBadHeapPtr32(f1f8)) {
+        return FallbackDefaultTeam(obj, team, f1f8);
+    }
+    DWORD f1fc = *(const DWORD*)(team + 0x1FC);
+    if (f1fc == 0xDDDDDDDDu || f1fc == 0xFEEEFEEEu || f1fc == 0xCDCDCDCDu) {
+        return FallbackDefaultTeam(obj, team, f1fc);
+    }
+    return (void*)team;
+}
+
+static BYTE __fastcall HookedTeamHas1F8(const BYTE* team, void* /*edx*/)
+{
+    if (!team || IsBadHeapPtr32((DWORD)team)) {
+        TeamUafLog("has1F8-team", team, (DWORD)team);
+        return 0;
+    }
+    DWORD p = *(const DWORD*)(team + 0x1F8);
+    if (IsBadHeapPtr32(p)) {
+        TeamUafLog("has1F8-ptr", team, p);
+        return 0;
+    }
+    return (*(const DWORD*)(p + 0x10) != 0u) ? 1 : 0;
+}
+
+static BYTE __fastcall HookedTeamHas1FC(const BYTE* team, void* /*edx*/)
+{
+    if (!team || IsBadHeapPtr32((DWORD)team)) {
+        TeamUafLog("has1FC-team", team, (DWORD)team);
+        return 0;
+    }
+    DWORD p = *(const DWORD*)(team + 0x1FC);
+    if (IsBadHeapPtr32(p)) {
+        TeamUafLog("has1FC-ptr", team, p);
+        return 0;
+    }
+    return (*(const DWORD*)(p + 0x10) != 0u) ? 1 : 0;
+}
+
+typedef int (__thiscall *PFN_TeamGetRel)(const void* self, const void* otherTeam);
+static PFN_TeamGetRel g_origTeamGetRel = NULL;
+static PFN_TeamGetRel g_playerGetRel   = NULL;
+
+static int __fastcall HookedTeamGetRelationship(const BYTE* team, void* /*edx*/, const void* otherTeam)
+{
+    if (!team || IsBadHeapPtr32((DWORD)team)) {
+        TeamUafLog("getRel-team", team, (DWORD)team);
+        return 1; // NEUTRAL
+    }
+    DWORD f1f8 = *(const DWORD*)(team + 0x1F8);
+    DWORD f1fc = *(const DWORD*)(team + 0x1FC);
+    if (IsBadHeapPtr32(f1f8) || IsBadHeapPtr32(f1fc)) {
+        TeamUafLog("getRel-ptr", team, IsBadHeapPtr32(f1f8) ? f1f8 : f1fc);
+        if (g_playerGetRel) {
+            DWORD proto = *(const DWORD*)(team + 0x04);
+            if (!IsBadHeapPtr32(proto)) {
+                DWORD player = *(const DWORD*)(proto + 0x08);
+                if (!IsBadHeapPtr32(player)) {
+                    return g_playerGetRel((const void*)player, otherTeam);
+                }
+            }
+        }
+        return 1; // NEUTRAL
+    }
+    return g_origTeamGetRel(team, otherTeam);
+}
+
+static void InstallTeamUafFix(BYTE* exe)
+{
+    int installed = 0;
+
+    // 23A: Object::getTeam (exact 26-byte prefix at g_addr->objGetTeamVA)
+    static const BYTE expGetTeam[26] = {
+        0x8B, 0x81, 0x14, 0x04, 0x00, 0x00,
+        0x85, 0xC0, 0x74, 0x14,
+        0x83, 0xB8, 0xF8, 0x01, 0x00, 0x00, 0x00,
+        0x75, 0x0B,
+        0x8B, 0x89, 0x18, 0x04, 0x00, 0x00,
+        0xE9
+    };
+    if (g_addr && g_addr->objGetTeamVA) {
+        BYTE* getTeamAddr = (BYTE*)g_addr->objGetTeamVA;
+        if (IsAddrInExeCode(exe, (DWORD)getTeamAddr) &&
+            RangeReadable((DWORD)getTeamAddr, sizeof(expGetTeam)) &&
+            memcmp(getTeamAddr, expGetTeam, sizeof(expGetTeam)) == 0) {
+            if (InstallRawJmp(getTeamAddr, (void*)&HookedObjGetTeam, 6)) {
+                installed++;
+                Log("Feature23A installed: TeamUafFix Object::getTeam @ %p", getTeamAddr);
+            } else {
+                Log("Feature23A install FAILED @ %p", getTeamAddr);
+            }
+        } else {
+            Log("Feature23A SKIP: Object::getTeam bytes mismatch @ %p", getTeamAddr);
+        }
+    }
+
+    // 23B: Team::has1F8 (unique 17-byte AOB, Retail + Steam)
+    static const BYTE patHas1F8[17] = {
+        0x8B, 0x81, 0xF8, 0x01, 0x00, 0x00,
+        0x33, 0xC9, 0x39, 0x48, 0x10,
+        0x0F, 0x95, 0xC1, 0x8A, 0xC1, 0xC3
+    };
+    static const char mask17[] = "xxxxxxxxxxxxxxxxx";
+    int hits1 = 0;
+    BYTE* hit1 = AobScanTextUnique(exe, patHas1F8, mask17, &hits1);
+    if (hit1 && InstallRawJmp(hit1, (void*)&HookedTeamHas1F8, 6)) {
+        installed++;
+        Log("Feature23B installed: TeamUafFix Team::has1F8 (AOB) @ %p", hit1);
+    } else {
+        Log("Feature23B SKIP/FAIL: Team::has1F8 AOB hits=%d", hits1);
+    }
+
+    // 23C: Team::has1FC (unique 17-byte AOB, Retail + Steam)
+    static const BYTE patHas1FC[17] = {
+        0x8B, 0x81, 0xFC, 0x01, 0x00, 0x00,
+        0x33, 0xC9, 0x39, 0x48, 0x10,
+        0x0F, 0x95, 0xC1, 0x8A, 0xC1, 0xC3
+    };
+    int hits2 = 0;
+    BYTE* hit2 = AobScanTextUnique(exe, patHas1FC, mask17, &hits2);
+    if (hit2 && InstallRawJmp(hit2, (void*)&HookedTeamHas1FC, 6)) {
+        installed++;
+        Log("Feature23C installed: TeamUafFix Team::has1FC (AOB) @ %p", hit2);
+    } else {
+        Log("Feature23C SKIP/FAIL: Team::has1FC AOB hits=%d", hits2);
+    }
+
+    // 23D: Module::getObject()->getTeam() inlined copy (unique 29-byte AOB)
+    static const BYTE patModGetTeam[29] = {
+        0x8B, 0x49, 0x08,
+        0x8B, 0x81, 0x14, 0x04, 0x00, 0x00,
+        0x85, 0xC0, 0x74, 0x14,
+        0x83, 0xB8, 0xF8, 0x01, 0x00, 0x00, 0x00,
+        0x75, 0x0B,
+        0x8B, 0x89, 0x18, 0x04, 0x00, 0x00,
+        0xE9
+    };
+    static const char mask29[] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    int hits3 = 0;
+    BYTE* hit3 = AobScanTextUnique(exe, patModGetTeam, mask29, &hits3);
+    if (hit3 && InstallRawJmp(hit3 + 3, (void*)&HookedObjGetTeam, 6)) {
+        installed++;
+        Log("Feature23D installed: TeamUafFix Module::getTeam (AOB) @ %p", hit3 + 3);
+    } else {
+        Log("Feature23D SKIP/FAIL: Module::getTeam AOB hits=%d", hits3);
+    }
+
+    // 23E: Team::~Team() poison removal (ROOT CAUSE, unique 23-byte AOB)
+    //   EA left `mov eax, 0xDDDDDDDD` before storing +0x1F8/+0x1FC/+0x10/+0x30
+    //   in Team::~Team(), overwriting the 0 it just wrote and tricking all 38
+    //   inlined `if (team->m_1f8 != 0)` checks into dereferencing freed Team*.
+    //   Patching `B8 DD DD DD DD` -> `31 C0 90 90 90` (`xor eax, eax; nop*3`)
+    //   keeps +0x1F8/+0x1FC zeroed so all 38 inlined sites fall back cleanly.
+    static const BYTE patTeamDtorPoison[23] = {
+        0xB8, 0xDD, 0xDD, 0xDD, 0xDD,
+        0x89, 0x86, 0xF8, 0x01, 0x00, 0x00,
+        0x89, 0x86, 0xFC, 0x01, 0x00, 0x00,
+        0x89, 0x46, 0x10,
+        0x89, 0x46, 0x30
+    };
+    static const char mask23[] = "xxxxxxxxxxxxxxxxxxxxxxx";
+    int hitsDtor = 0;
+    BYTE* hitDtor = AobScanTextUnique(exe, patTeamDtorPoison, mask23, &hitsDtor);
+    if (hitDtor) {
+        uintptr_t protBase = (uintptr_t)hitDtor & ~(uintptr_t)7;
+        SIZE_T protLen = ((uintptr_t)hitDtor - protBase) + 8;
+        DWORD oldProt = 0;
+        if (VirtualProtect((void*)protBase, protLen, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            static const BYTE zeroEax[5] = { 0x31, 0xC0, 0x90, 0x90, 0x90 };
+            bool ok = SuspendOtherThreadsAndPatch(hitDtor, zeroEax, 5);
+            DWORD tmpProt = 0;
+            VirtualProtect((void*)protBase, protLen, oldProt, &tmpProt);
+            if (ok) {
+                installed++;
+                Log("Feature23E installed: TeamUafFix Team::~Team poison->0 (AOB) @ %p", hitDtor);
+            } else {
+                Log("Feature23E install FAILED (SuspendOtherThreadsAndPatch) @ %p", hitDtor);
+            }
+        } else {
+            Log("Feature23E install FAILED (VirtualProtect) @ %p", hitDtor);
+        }
+    } else {
+        Log("Feature23E SKIP/FAIL: Team::~Team poison AOB hits=%d", hitsDtor);
+    }
+
+    // 23F: Team::getRelationship guard (unique 24-byte AOB, Retail + Steam)
+    static const BYTE patTeamGetRel[24] = {
+        0x83, 0xEC, 0x08,
+        0x53,
+        0x8B, 0xD9,
+        0x8B, 0x83, 0xF8, 0x01, 0x00, 0x00,
+        0x83, 0x78, 0x10, 0x00,
+        0x56, 0x57,
+        0x8B, 0x7C, 0x24, 0x18,
+        0x74, 0x38
+    };
+    static const char mask24[] = "xxxxxxxxxxxxxxxxxxxxxxxx";
+    int hitsRel = 0;
+    BYTE* hitRel = AobScanTextUnique(exe, patTeamGetRel, mask24, &hitsRel);
+    if (hitRel) {
+        if (RangeReadable((DWORD)(hitRel + 0x92), 16) &&
+            hitRel[0x92] == 0x8B && hitRel[0x93] == 0x53 && hitRel[0x94] == 0x04 &&
+            hitRel[0x99] == 0xE8) {
+            INT32 rel32 = *(const INT32*)(hitRel + 0x9A);
+            DWORD playerRelAddr = (DWORD)(hitRel + 0x99 + 5 + rel32);
+            if (IsAddrInExeCode(exe, playerRelAddr)) {
+                g_playerGetRel = (PFN_TeamGetRel)playerRelAddr;
+            }
+        }
+        if (InstallInlineHook(hitRel, (void*)&HookedTeamGetRelationship, 6, (void**)&g_origTeamGetRel)) {
+            installed++;
+            Log("Feature23F installed: TeamUafFix Team::getRelationship (AOB) @ %p (playerRel=%p)",
+                hitRel, (void*)g_playerGetRel);
+        } else {
+            Log("Feature23F install FAILED @ %p", hitRel);
+        }
+    } else {
+        Log("Feature23F SKIP/FAIL: Team::getRelationship AOB hits=%d", hitsRel);
+    }
+    (void)installed;
+}
+
+// ---------------------------------------------------------------------------
+// Feature 24: ObjLookupNullFix (AOB-scanned NULL guard @ 0x00883FEC Steam / 0x00845F7C Retail)
+//   Fixes late-game crash reading [edi+0x374] (0x00000374) when iterating a
+//   player's ObjectID list ([ebp+0x12F4..0x12F8]) and findObjectByID() returns
+//   NULL for an already-destroyed object (or id == 0).
+//   100% lockstep-safe: only triggers on EDI == NULL / bad ptr that would
+//   otherwise immediately raise 0xC0000005.
+// ---------------------------------------------------------------------------
+static DWORD g_objLookupResumeAddr = 0;
+static DWORD g_objLookupSkipAddr   = 0;
+static volatile LONG g_objLookupNullPrevented = 0;
+
+static void __stdcall ObjLookupNullLog(DWORD badObj, DWORD badSub)
+{
+    LONG n = InterlockedIncrement(&g_objLookupNullPrevented);
+    if (n <= 5 || (n % 100) == 0) {
+        Log("Feature24 ObjLookupNullFix: prevented NULL deref (obj=%p, sub374=%p, #%ld)",
+            (void*)badObj, (void*)badSub, n);
+    }
+}
+
+static void __declspec(naked) ObjLookupNullDetour()
+{
+    __asm {
+        test edi, edi
+        jz   short skip_null
+        cmp  edi, 0x10000
+        jb   short skip_null
+        mov  ecx, [edi + 0x374]
+        test ecx, ecx
+        jz   short skip_sub_null
+        cmp  ecx, 0x10000
+        jb   short skip_sub_null
+        jmp  dword ptr [g_objLookupResumeAddr]
+    skip_null:
+        pushad
+        push 0
+        push edi
+        call ObjLookupNullLog
+        popad
+        jmp  dword ptr [g_objLookupSkipAddr]
+    skip_sub_null:
+        pushad
+        push ecx
+        push edi
+        call ObjLookupNullLog
+        popad
+        jmp  dword ptr [g_objLookupSkipAddr]
+    }
+}
+
+static void InstallObjLookupNullFix(BYTE* exe)
+{
+    static const BYTE patObjLookup[22] = {
+        0x8B, 0x8F, 0x74, 0x03, 0x00, 0x00, // mov ecx, [edi+0x374]
+        0x8B, 0x01,                         // mov eax, [ecx]
+        0x8B, 0x90, 0xCC, 0x01, 0x00, 0x00, // mov edx, [eax+0x1CC]
+        0xFF, 0xD2,                         // call edx
+        0x8B, 0xF0,                         // mov esi, eax
+        0x85, 0xF6,                         // test esi, esi
+        0x74, 0x1C                          // je +0x1C (-> hit + 0x32)
+    };
+    static const char mask22[] = "xxxxxxxxxxxxxxxxxxxxxx";
+    int hits = 0;
+    BYTE* hit = AobScanTextUnique(exe, patObjLookup, mask22, &hits);
+    if (!hit) {
+        Log("Feature24 SKIP: ObjLookupNullFix AOB scan failed (hits=%d)", hits);
+        return;
+    }
+
+    g_objLookupResumeAddr = (DWORD)(hit + 6);
+    g_objLookupSkipAddr   = (DWORD)(hit + 0x32);
+    if (InstallRawJmp(hit, (void*)&ObjLookupNullDetour, 6)) {
+        Log("Feature24 installed: ObjLookupNullFix (AOB) @ %p (resume=%p, skip=%p)",
+            hit, (void*)g_objLookupResumeAddr, (void*)g_objLookupSkipAddr);
+    } else {
+        Log("Feature24 install FAILED @ %p", hit);
+    }
+}
+
 static const GameBuildAddrs* SelectGameBuild(BYTE* exe, DWORD* stampOut)
 {
     DWORD stamp = 0;
@@ -7522,6 +7874,16 @@ static DWORD WINAPI InstallerThread(LPVOID)
         InstallAudioNullFix(exe);
     }
 
+    // Feature 23: TeamUafFix (dangling freed Team* guard; Retail + Steam universal)
+    if (g_cfgTeamUafFix) {
+        InstallTeamUafFix(exe);
+    }
+
+    // Feature 24: ObjLookupNullFix (AOB-scanned findObjectByID NULL guard; Retail + Steam universal)
+    if (g_cfgObjLookupNullFix) {
+        InstallObjLookupNullFix(exe);
+    }
+
     // Feature 10: CrashDiag + MiniDump + 32-bit VA watermark + HangWatchdog
     if (g_cfgCrashDiag) {
         ULONG guar = 65536;
@@ -7538,9 +7900,9 @@ static DWORD WINAPI InstallerThread(LPVOID)
         if (wd) CloseHandle(wd);
     }
 
-    Log("RA3Fix v4.3 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d astaropt=%d pfpool=%d pfbackoff=%d lanfix=%d lanext=%d actpair=%d objflt=%d audiofix=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
+    Log("RA3Fix v4.4 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d astaropt=%d pfpool=%d pfbackoff=%d lanfix=%d lanext=%d actpair=%d objflt=%d audiofix=%d teamfix=%d objnull=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
         g_addr ? g_addr->name : "UNKNOWN", exe, g_cfgChainDXVK, g_cfgBindCCD0, g_cfgHighPrio,
-        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgAStarOpt, g_cfgPfStrategyPoolOpt, g_cfgPathBackoff, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
+        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgAStarOpt, g_cfgPfStrategyPoolOpt, g_cfgPathBackoff, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgTeamUafFix, g_cfgObjLookupNullFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
         g_cfgPerfLog, g_cfgLuaBench, g_cfgAptLog, g_cfgAptCli);
     return 0;
 }

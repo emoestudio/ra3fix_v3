@@ -2,6 +2,22 @@
 
 Target: Command & Conquer: Red Alert 3 v1.12 (`RA3_1.12.game` — Retail/Origin & Steam dual-build auto-detection) + Corona Mod 3.259 (`EnhancerCorona.dll`).
 
+## v4.4 (2026-12-27) — Phase 4C Tier 1 & Tier 2 Pathfind Opts + `TeamUafFix` & `ObjLookupNullFix`
+- **Feature 20 (`AStarOpt=1`, Retail-only, 100% Bit-Exact)** & **Per-Chunk `PfOverlapOpt=1`**:
+  - A* Open Clear $O(K\log K) \to O(K)$ (`0x006969D0`), A* Closed Clear coalesced reset (`0x0068AA20`), `Path_Manager` 512-ring queue SSE2 dedup (`0x0068D340`).
+  - Upgraded `PfOverlapOpt=1` to 64×64 per-chunk (16×16 cell) versioning (`g_pfChunkGen[4096]`) covering all 5 cell mutators on Retail (with transparent global-gen fallback on Steam / `PfOverlapOpt=2`), lifting `scenario_g_heavy` cache hit rate to **98.9%–99.0%**.
+  - `ActivePairOpt` (`Feature 16`): `ACT_MAX_NODES` headroom expanded `262144 -> 524288` with atomic pre-count migration fix.
+- **Feature 21 (`PfStrategyPoolOpt=1`, Tier 2A, Retail-only, 100% Bit-Exact)**:
+  - 8-slot lock-free CAS strategy pool + Open Heap `std::vector` capacity reuse (capped at `<= 4096` ptrs = 16 KiB) at `0x006A2350`, reaching **99.1% Open Heap reuse** (`poolHits=116 heapReuse=115 fallback=0`) on `scenario_g_heavy`.
+- **Feature 22 (`PathBackoff=0`, Tier 2B, Retail-only, INI-gated Behavior-Changing)**:
+  - Deterministic `(ObjectID, m_frame, occA >= PathBackoffQueueMin)` callsite hook at `0x0069D8CE` with hard `IsMultiplayerMode` bypass (never active in multiplayer) and direct `theGameLogicVA` read.
+- **Feature 23 (`TeamUafFix=1`, dual-build + pure `.text` AOB scan, 100% Lockstep-Safe)**:
+  - Fixes the engine `Team*` Use-After-Free crash in `Team::has1F8` (Steam `0x0087AC68` / Retail `0x0083CBB8`) and `Team::getRelationship` (Steam `0x00889C3C` / Retail `0x0084BC00`) reading `0xDDDDDDED` on script-heavy maps (e.g., Zion).
+  - **Root-cause fix (`23E`)**: Patches the `Team::~Team()` poison site (`0x0088CCA5` Steam / `0x0084EC65` Retail, entry `0x0084EAE0+0x185`, unique 23-byte AOB, patched via `SuspendOtherThreadsAndPatch`) from `mov eax, 0xDDDDDDDD` to `xor eax, eax; nop*3` so freed `Team` memory keeps `+0x1F8/+0x1FC` zeroed, fixing all **38 inlined** `if (team->m_1f8 != 0)` sites across `RA3_1.12.game`.
+  - **Defense-in-depth (`23A–23D`, `23F`)**: Guards `Object::getTeam()`, inlined `Module::getTeam()`, `Team::has1F8`, `Team::has1FC`, and `Team::getRelationship()` (falling back cleanly to `Player::getRelationship` / `NEUTRAL`).
+- **Feature 24 (`ObjLookupNullFix=1`, pure `.text` AOB scan, 100% Lockstep-Safe)**:
+  - Fixes the late-game NULL-pointer dereference reading `0x00000374` (`0x00883FEC` Steam / `0x00845F7C` Retail) when iterating a player's `ObjectID` list (`[ebp+0x12F4..0x12F8]`) and `TheGameLogic->findObjectByID()` returns `NULL` for an already-destroyed object (`EDI == 0`).
+
 ## v4.3 (2026-12-27) — Dual-Build Steam/Retail Unlock, `AudioNullFix`, Topology-Aware CPU Affinity & Zero-Click LAN Closed-Loop
 - **Dual-Build Auto-Detection (`Retail-1.12` `0x4A53BB67` & `Steam-1.12` `0x50185C01`)**:
   - Added `GameBuildAddrs` lookup table and PE `TimeDateStamp` + byte-prologue auto-selector (`SelectGameBuild`), unlocking **100% of all 18 v4.2 fixes & optimizations** (`SetNext`, `StateMachine UAF`, `PresentWrap`, `PathfindOpt`, `HashLookupOpt`, `SapPairOpt`, `AllocBinOpt`, `PathfindOverlapOpt` + 12 mutators + `dupSkip`, `ActivePairOpt`, `ObjFilterOpt`, `DesyncLog` + CRC ring buffer, `LanNicFix`/`LanExtRule`, `CrashDiag`) on **Steam `RA3_1.12.game`** with zero regression on Retail/Origin builds.
