@@ -6,11 +6,11 @@
 
 - **双版本自动识别 + 音频空指针防崩 (`AudioNullFix=1`)**：自动匹配 Retail/Origin 与 Steam 版 `RA3_1.12.game` 地址表（同一份 `d3d9.dll` 跨平台联机锁步一致）；新增纯 `.text` AOB 特征定位的 `rw::audio` 异步流空指针防崩（Feature 19）。
 - **通用拓扑自适应 CPU 绑核 (`BindCCD0=1` + `AffinityMask=0`)**：使用 `GetLogicalProcessorInformationEx` + `GetProcessGroupAffinity` 动态识别拓扑（单组 ≤32 逻辑核下生效，>32 线程或多组自动交还 OS 调度）：Intel 大小核自动绑 P-Core；AMD 多 CCD / 3D V-Cache 优先绑最大 L3 域（如 7950X3D/9950X3D 的 96 MiB 3D V-Cache CCD），同容量确定性选 CCD0；单 L3 CPU（如 5600/7800X3D/9800X3D）自动跳过；支持 `AffinityMask` 手动十六进制/十进制覆盖。
-- **Phase 1 — 寻路、碰撞表 #1 与内存分配器优化**：`SapPairOpt`（262,144 桶 Hash 替代 `0x00997C40` 84% CPU 瓶颈）、`AllocBinOpt`（O(1) 大块分配）、`PathfindOpt` + `PathfindOverlapOpt`（`CheckGoalOverlap` 12 处写入口代际缓存，命中率 99.2%）。
-- **Phase 2 — BroadPhase 碰撞表 #2 优化 (`ActivePairOpt=1`)**：65,536 桶雪崩哈希 + 64B 缓存行致密数组 + L1 并行 `states[]` 4 宽快跳，彻底消除 22%–25% CPU 热点，4K UltraHigh 实测帧率 **+45%～+51%**，1% Low **+65%～+220%**。
+- **Phase 1 — 寻路、碰撞表 #1 与内存分配器优化**：`SapPairOpt`（262,144 桶 Hash 替代 `0x00997C40` 84% CPU 瓶颈）、`AllocBinOpt`（O(1) 大块分配）、`PathfindOpt` + `PfOverlapOpt`（`CheckGoalOverlap` 12 处写入口代际缓存，564 单位命中率 99.2%）。
+- **Phase 2 — BroadPhase 碰撞表 #2 优化 (`ActivePairOpt=1`)**：65,536 桶雪崩哈希 + 64B 缓存行致密数组 + L1 并行 `states[]` 4 宽快跳（Phase 4B 已升级为 16 宽 SSE2），彻底消除 22%–25% CPU 热点，4K UltraHigh 实测帧率 **+45%～+51%**，1% Low **+65%～+220%**。
 - **Phase 3A — 局域网多网卡发现修复 (`LanNicFix=1`)**：Hook `ws2_32!gethostbyname` / `sendto` / `bind`，自动屏蔽虚拟网卡（Tailscale/WSL/Hyper-V/VMware/VPN 等）、优先物理局域网网卡并将 `255.255.255.255` 广播定向到目标子网；配套 `tools/ra3_lan_cli.py` 与 `tools/run_lan_closedloop.ps1` 实现零点击双机联机闭环（实测 6h46m / 368,000+ 帧 `desync = 0`）。
 - **Phase 3B — 局域网日冕扩展模式同步 (`LanExtRule=1`)**：将日冕战网扩展规则（`DisableSuperWeapon` / `CoronaPVE` / `ScatterOre` / `CheatMultiplier` / `AICheatMultiplier`）引入局域网大厅，通过 48 字节 `RA3EXTR1` UDP 边带协议在 8086–8093 广播中自动同步，严格加锁 `EnhancerCorona.dll` 内部 `std::mutex (0x47345C)` 并在解锁后刷新缓存全局量（`0x47A71C`/`0x47A7A4`），`frame > 0` 硬冻结保证联机锁步安全。
-- **Phase 4 / 4B — SSE2 对象过滤器加速 (`ObjFilterOpt=1`) + 热路径微优化**：对 `ObjectFilter` 热路径（`0x004DC740` / `0x004D9280` / `0x004E39C0`：`KindOf`/`Status`/`TestObject`）实施锁步等价 SSE2 向量化，并在 Phase 4B 为 `ActivePairOpt`（16 宽 SSE2 `states[]` 快跳 + `_mm_prefetch`）、`PathfindOverlapOpt`（64B 缓存行对齐 + SSE2 8-DWORD 键比对，99.4% 命中率）与 `HashLookupOpt`（非 2 次幂除数缓存 + `bucketCount==0` 保护）完成零锁步风险微调；4K 380 单位混战稳锁 **30.19–30.30 FPS**，660 单位超重压场景提升至 **18.04–18.69 FPS**（p50 `65.95–67.34 ms`，p99 `74.70–88.26 ms`）。
+- **Phase 4 / 4B — SSE2 对象过滤器加速 (`ObjFilterOpt=1`) + 热路径微优化**：对 `ObjectFilter` 热路径（`0x004DC740` / `0x004D9280` / `0x004E39C0`：`KindOf`/`Status`/`TestObject`）实施锁步等价 SSE2 向量化，并在 Phase 4B 为 `ActivePairOpt`（16 宽 SSE2 `states[]` 快跳 + `_mm_prefetch`）、`PfOverlapOpt`（64B 缓存行对齐 + SSE2 8-DWORD 键比对，960 单位实测 99.4%–99.5% 命中率）与 `HashOpt`（非 2 次幂除数缓存 + `bucketCount==0` 保护）完成零锁步风险微调；4K 380 单位混战稳锁 **30.19–30.30 FPS**，660 单位超重压场景提升至 **18.04–18.69 FPS**（p50 `65.95–67.34 ms`，p99 `74.70–88.26 ms`）。
 
 ## 2. 目录结构与核心文件
 
@@ -18,7 +18,8 @@
 | :--- | :--- |
 | `d3d9proxy.cpp` | 核心代理 DLL 源码（x86, MSVC `/O2 /MT /LD`，v4.3），输出 `d3d9.dll`（195,072 字节） |
 | `d3d9.def` | 导出表（`Direct3DCreate9`, `Direct3DCreate9Ex`） |
-| `build.ps1` | 一键编译脚本（自动探测 VS2022 Community / VS2019 BuildTools x86） |
+| `build.ps1` | PowerShell 编译脚本（VS2022 Community MSVC 14.44 x86 + WinSDK 10.0.26100.0） |
+| `build_vs.bat` | 批处理编译脚本（自动探测 VS2022 Community / VS2019 BuildTools x86） |
 | `tools/ra3_lan_cli.py` | 局域网双机监听、伪 Peer 广播与 `RA3EXTR1` 扩展规则发包/校验 CLI |
 | `RA3Fix.ini.template` | 配置文件模板（部署至 `<RA3>\Data\RA3Fix.ini`） |
 | `RA3Fix_v4.3_MP_Patch.zip` | 面向联机好友分发的干净补丁包（`d3d9.dll` + `RA3Fix.ini` + `安装说明.txt` + `README.md` + `CHANGELOG.md`） |
@@ -36,11 +37,11 @@
    ```powershell
    python verify_v3_dll.py
    ```
-   确认退出码为 0、零警告、仅依赖 `KERNEL32.dll`（`/MT` 静态 CRT）且 12 处 Hook 校验全通过。
+   确认退出码为 0、零警告、仅依赖 `KERNEL32.dll` 与 `USER32.dll`（`/MT` 静态 CRT，无动态 VC 运行库依赖）且 Hook 校验全通过。
 2. **部署**：
    - 将 `d3d9.dll` 复制到 `D:\Games\Red Alert 3\Data\d3d9.dll`（游戏目录内可保留 `d3d9_dxvk.dll` 供 `ChainDXVK=1` 链式加载；`CrashDiag=1` 已自动优先加载系统 `System32\dbghelp.dll`，不依赖游戏目录老版 2005 `dbghelp.dll`）。
    - 编辑 `D:\Games\Red Alert 3\Data\RA3Fix.ini` 控制开关。
-3. **日常安全配置**（v4.2 默认值，非压测/调试状态必须恢复为此配置）：
+3. **日常安全配置**（v4.3 默认值，非压测/调试状态必须恢复为此配置）：
    ```ini
    [RA3Fix]
    ChainDXVK=1

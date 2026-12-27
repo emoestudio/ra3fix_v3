@@ -5721,7 +5721,10 @@ static void __fastcall ActPairProcessCollisions(void* bp, void* /*edx*/)
                    _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i*)(states + i)), vIgnore)) == 0xFFFF) {
                 i += 16u;
             }
-            while (i + 4u <= st->count && *(const DWORD*)(states + i) == 0x02020202u) {
+            while (i + 4u <= st->count) {
+                DWORD w4;
+                memcpy(&w4, states + i, sizeof(w4));
+                if (w4 != 0x02020202u) break;
                 i += 4u;
             }
             if (i >= st->count) break;

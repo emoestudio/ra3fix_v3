@@ -2,7 +2,7 @@ RA3Fix v4.3 4K 性能优化、局域网修复与防崩补丁包 — 安装与使
 ====================================================================
 适用版本：Red Alert 3 v1.12（自动识别零售/Origin 版与 Steam 版）+ 日冕 Mod (Corona 3.259)
 文件校验：d3d9.dll (195,072 字节)
-SHA-256：C4F3D997ACDA893A2364B4ED7D2B174169EE4071E6E5B5E32E42F9105240BD9F
+SHA-256：C7D20584F77FA43D9C53DDC430DD5928D57248C13D891B791AA16CB53BB8234E
 
 一、安装步骤
 1. 打开你的红警 3 游戏目录中的 Data 文件夹（里面能看到 RA3_1.12.game）。
@@ -10,9 +10,9 @@ SHA-256：C4F3D997ACDA893A2364B4ED7D2B174169EE4071E6E5B5E32E42F9105240BD9F
 2. 如果 Data 文件夹里原本已经有 d3d9.dll（例如以前装过 DXVK）：
    - 如果原 d3d9.dll 是 DXVK，请先把它改名为 d3d9_dxvk.dll（RA3Fix 会自动链式加载它）。
    - 如果 Data 文件夹里没有 d3d9_dxvk.dll，也完全没关系，RA3Fix 会自动回退到系统原生 D3D9。
-3. 将本压缩包内的两个文件直接复制到 Data 文件夹：
+3. 将本压缩包内的以下两个文件直接复制到 Data 文件夹：
    - d3d9.dll
-   - RA3Fix.ini（由 RA3Fix.ini.template 重命名）
+   - RA3Fix.ini
 4. 不要替换或删除系统目录的 dbghelp.dll；本补丁已自动优先加载系统自带的新版 System32\dbghelp.dll。
 5. 如果联机使用日冕战网，请务必“先打开日冕战网客户端，再启动游戏”。
 
@@ -29,11 +29,11 @@ SHA-256：C4F3D997ACDA893A2364B4ED7D2B174169EE4071E6E5B5E32E42F9105240BD9F
 三、验证安装是否生效
 正常启动一次游戏（到主菜单即可退出），打开 Data 文件夹下的 RA3Fix.log，看到末尾出现：
   RA3Fix v4.3 ready. build=Retail-1.12（或 Steam-1.12）
-  且看到 Auto BindCCD0、SapPairOpt、ActivePairOpt、ObjFilterOpt、AudioNullFix、LanNicFix、LanExtRule 均已就绪，即表示生效。
+  且看到 Auto BindCCD0（多 CCD/大小核显示绑核结果，单 L3 显示跳过提示）以及 SapPairOpt、ActivePairOpt、ObjFilterOpt、AudioNullFix、LanNicFix、LanExtRule 均已就绪，即表示生效。
 
 四、联机注意事项（重要）
 1. 联机双方（或全部玩家）请使用完全相同版本的 d3d9.dll（零售版与 Steam 版可直接使用同一份 DLL 互联），并保持优化与锁步相关开关为默认一致。
-2. 请不要修改默认的调试项（PerfLog=0、LuaBench=0、AptLog=0、AptCli=0），联机对局中即使误开也会被自动拦截。
+2. 请不要修改默认的调试项（PerfLog=0、LuaBench=0、AptLog=0、AptCli=0）；其中 LuaBench 在联机会话中会自动硬拦截，AptCli 在对局开始后（frame > 0）会自动拦截（仅保留只读 STATUS 查询），PerfLog 与 AptLog 仅为只读日志、默认关闭。
 
 五、如果联机遇到不同步（Desync）、闪退或卡死，请把这些文件发回来
 都在 Red Alert 3\Data\ 目录下：
