@@ -26,6 +26,14 @@ AllocBinOpt=1
 PfOverlapOpt=1
 ; 1 = AStarOpt (Retail-only, auto-skipped on Steam; lockstep-safe bit-exact O(K) OpenClear, coalesced ClosedClear, SSE2 512-ring QueueDedup)
 AStarOpt=1
+; 1 = PfStrategyPoolOpt (Retail-only, auto-skipped on Steam; lockstep-safe bit-exact 8-slot strategy + Open Heap vector capacity pool)
+PfStrategyPoolOpt=1
+; 1 = PathBackoff (Retail-only, INI-gated behavior-changing; deterministic congestion backoff on blocked-path recalc; auto-bypassed in MP)
+PathBackoff=0
+; Backoff cadence (power of 2 in [2, 32], default 8 -> 1 pass per 8 frames when congested)
+PathBackoffPeriod=8
+; Queue A occupancy threshold [1..511] to activate PathBackoff (default 96)
+PathBackoffQueueMin=96
 ; 1 = LAN multi-NIC fix (filters virtual NICs & directs 255.255.255.255 broadcasts to target subnet)
 LanNicFix=1
 ; 1 = hide virtual NICs (WSL/Hyper-V/Tailscale/VMware/VPN) when a physical LAN NIC exists

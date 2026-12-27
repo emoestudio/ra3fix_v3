@@ -65,6 +65,10 @@ static int g_cfgSapPairOpt = 1;
 static int g_cfgAllocBinOpt = 1;
 static int g_cfgPfOverlapOpt = 1;
 static int g_cfgAStarOpt = 1;
+static int g_cfgPfStrategyPoolOpt = 1;
+static int g_cfgPathBackoff = 0;
+static int g_cfgPathBackoffPeriod = 8;
+static int g_cfgPathBackoffQueueMin = 96;
 static int g_cfgLanNicFix = 1;
 static int g_cfgLanFilterVirtual = 1;
 static char g_cfgLanBindIP[64] = {0};
@@ -144,6 +148,8 @@ struct GameBuildAddrs {
     DWORD astarOpenClearRva;
     DWORD astarClosedClearRva;
     DWORD pfQueueContainsRva;
+    DWORD pfJobWorkerRva;
+    DWORD pfBackoffCallRva;
 };
 
 static const GameBuildAddrs kRetailAddrs = {
@@ -159,7 +165,8 @@ static const GameBuildAddrs kRetailAddrs = {
     0x293000u, 0x28EC39u,
     0x598010u, 0x5980E0u, 0x5982B0u, 0x5985E0u, 0x597D60u, 0x598330u,
     0x0DC740u, 0x0D9280u, 0x0E39C0u,
-    0x2969D0u, 0x28AA20u, 0x28D340u
+    0x2969D0u, 0x28AA20u, 0x28D340u,
+    0x2A2350u, 0x29D8CEu
 };
 
 static const GameBuildAddrs kSteamAddrs = {
@@ -175,7 +182,8 @@ static const GameBuildAddrs kSteamAddrs = {
     0x2D19D0u, 0x2CD689u,
     0x7292A0u, 0x729370u, 0x729540u, 0x729870u, 0x728FF0u, 0x7295C0u,
     0x11E0F0u, 0x11B060u, 0x1253F0u,
-    0u, 0u, 0u
+    0u, 0u, 0u,
+    0u, 0u
 };
 
 static const GameBuildAddrs* g_addr = NULL;
@@ -191,6 +199,15 @@ static volatile LONG g_pfMisses = 0;
 static volatile LONG g_pfMemoHits = 0;
 static volatile LONG g_pfMemoMisses = 0;
 static volatile DWORD g_pfCellGen = 1;
+static volatile LONG g_pfStratPoolHits = 0;
+static volatile LONG g_pfStratPoolFallback = 0;
+static volatile LONG g_pfStratHeapReuse = 0;
+static volatile LONG g_pfBackoffPass = 0;
+static volatile LONG g_pfBackoffSkip = 0;
+static volatile LONG g_pfBackoffMpBypass = 0;
+static volatile LONG g_pfBackoffMpLogged = 0;
+static volatile LONG g_pfBackoffMaxOccA = 0;
+static DWORD g_peStamp = 0;
 static volatile LONG g_desyncCount = 0;
 static volatile LONG g_dumpSeq = 0;
 static volatile LONG g_luaMpBlockLogged = 0;
@@ -242,6 +259,10 @@ static void LoadConfig()
     g_cfgAllocBinOpt        = GetPrivateProfileIntA("RA3Fix", "AllocBinOpt", 1, ini);
     g_cfgPfOverlapOpt       = GetPrivateProfileIntA("RA3Fix", "PfOverlapOpt", 1, ini);
     g_cfgAStarOpt           = GetPrivateProfileIntA("RA3Fix", "AStarOpt", 1, ini);
+    g_cfgPfStrategyPoolOpt  = GetPrivateProfileIntA("RA3Fix", "PfStrategyPoolOpt", 1, ini);
+    g_cfgPathBackoff        = GetPrivateProfileIntA("RA3Fix", "PathBackoff", 0, ini);
+    g_cfgPathBackoffPeriod  = GetPrivateProfileIntA("RA3Fix", "PathBackoffPeriod", 8, ini);
+    g_cfgPathBackoffQueueMin = GetPrivateProfileIntA("RA3Fix", "PathBackoffQueueMin", 96, ini);
     g_cfgLanNicFix          = GetPrivateProfileIntA("RA3Fix", "LanNicFix", 1, ini);
     g_cfgLanFilterVirtual   = GetPrivateProfileIntA("RA3Fix", "LanFilterVirtual", 1, ini);
     GetPrivateProfileStringA("RA3Fix", "LanBindIP", "", g_cfgLanBindIP, sizeof(g_cfgLanBindIP), ini);
@@ -259,6 +280,19 @@ static void LoadConfig()
     g_cfgHangWatchdogSec    = GetPrivateProfileIntA("RA3Fix", "HangWatchdogSec", 20, ini);
     if (g_cfgLuaBenchIntervalMs < 100) g_cfgLuaBenchIntervalMs = 100;
     if (g_cfgHangWatchdogSec < 0) g_cfgHangWatchdogSec = 0;
+    if (g_cfgPathBackoffQueueMin < 1) g_cfgPathBackoffQueueMin = 1;
+    if (g_cfgPathBackoffQueueMin > 511) g_cfgPathBackoffQueueMin = 511;
+    {
+        int p = g_cfgPathBackoffPeriod;
+        if (p < 2) p = 2;
+        else if (p > 32) p = 32;
+        else {
+            int po2 = 2;
+            while ((po2 << 1) <= p) po2 <<= 1;
+            p = po2;
+        }
+        g_cfgPathBackoffPeriod = p;
+    }
 }
 
 static void LogToFile(const char* fileName, const char* fmt, va_list ap)
@@ -841,6 +875,24 @@ static bool InstallRawJmp(void* target, void* detourFn, int patchLen)
     return patched;
 }
 
+static bool InstallRawCall(void* target, void* detourFn)
+{
+    if (!target) return false;
+    DWORD alignedAddr = ((DWORD)target) & ~7u;
+    SIZE_T protLen = (SIZE_T)(((DWORD)target - alignedAddr) + 8u);
+    if (!RangeReadable(alignedAddr, (DWORD)protLen)) return false;
+    DWORD oldProt;
+    if (!VirtualProtect((void*)alignedAddr, protLen, PAGE_EXECUTE_READWRITE, &oldProt))
+        return false;
+    BYTE call5[5];
+    call5[0] = 0xE8;
+    *(DWORD*)(call5 + 1) = (DWORD)detourFn - ((DWORD)target + 5);
+    bool patched = SuspendOtherThreadsAndPatch((BYTE*)target, call5, 5);
+    VirtualProtect((void*)alignedAddr, protLen, oldProt, &oldProt);
+    FlushInstructionCache(GetCurrentProcess(), (void*)alignedAddr, protLen);
+    return patched;
+}
+
 // Forward declaration for Fix 2 -> CrashDiag minidump integration
 static void WriteMiniDumpSafe(EXCEPTION_POINTERS* ep, const char* tag);
 
@@ -1369,13 +1421,33 @@ static void FlushPerfWindow(LARGE_INTEGER now)
             g_ftExcludedLong, g_ftExcludedOther);
     }
     static int s_pfLogTick = 0;
-    if (g_cfgPfOverlapOpt && (++s_pfLogTick % 6) == 0) {
-        LONG hits = g_pfMemoHits;
-        LONG misses = g_pfMemoMisses;
-        LONG tot = hits + misses;
-        if (tot > 0) {
-            Log("PfOverlapOpt: hits=%ld misses=%ld hitRate=%.1f%% gen=%u",
-                hits, misses, 100.0 * (double)hits / (double)tot, (unsigned)g_pfCellGen);
+    if ((++s_pfLogTick % 6) == 0) {
+        if (g_cfgPfOverlapOpt) {
+            LONG hits = g_pfMemoHits;
+            LONG misses = g_pfMemoMisses;
+            LONG tot = hits + misses;
+            if (tot > 0) {
+                Log("PfOverlapOpt: hits=%ld misses=%ld hitRate=%.1f%% gen=%u",
+                    hits, misses, 100.0 * (double)hits / (double)tot, (unsigned)g_pfCellGen);
+            }
+        }
+        if (g_cfgPfStrategyPoolOpt) {
+            LONG ph = g_pfStratPoolHits;
+            LONG pf = g_pfStratPoolFallback;
+            LONG hr = g_pfStratHeapReuse;
+            if (ph + pf > 0) {
+                Log("PfStrategyPoolOpt: poolHits=%ld heapReuse=%ld fallback=%ld", ph, hr, pf);
+            }
+        }
+        if (g_cfgPathBackoff) {
+            LONG bp = g_pfBackoffPass;
+            LONG bs = g_pfBackoffSkip;
+            LONG bm = g_pfBackoffMpBypass;
+            LONG mo = g_pfBackoffMaxOccA;
+            if (bp + bs + bm > 0) {
+                Log("PathBackoff: pass=%ld skip=%ld mpBypass=%ld maxOccA=%ld (period=%d qMin=%d)",
+                    bp, bs, bm, mo, g_cfgPathBackoffPeriod, g_cfgPathBackoffQueueMin);
+            }
         }
     }
     g_ftCount = 0;
@@ -3461,6 +3533,267 @@ static void InstallAStarOpt(BYTE* exe)
         } else {
             Log("Feature20C install FAILED @ %p", p);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 21: PfStrategyPoolOpt (Phase 4C Tier 2A-1, 100% bit-exact, lockstep-safe)
+//   Replaces Path_Manager worker job @ Retail RVA 0x2A2350 (0x006A2350, __cdecl,
+//   12B check, 5B JMP) with an 8-slot lock-free CAS strategy + Open Heap vector
+//   capacity pool (max obj size 0xE4 -> 0xE8 alignas(16), cached Open Heap cap
+//   bounded to <= 4096 ptrs = 16 KiB). Properly invokes vt[0](flags=0) so
+//   [S+0x68] refcount is released without freeing slot storage or cached Open Heap,
+//   and keeps 0x69B5E0 / 0x69B6B0 (Feature 20A/20B) fully intact.
+//   Falls back to native engineAlloc/vt[0](1) when all 8 slots are busy.
+// ---------------------------------------------------------------------------
+struct PfStrategySlot {
+    volatile LONG busy;
+    BYTE* openVecBegin;
+    BYTE* openVecCap;
+    alignas(16) BYTE storage[0xE8];
+};
+
+static const int kPfStratSlotCount = 8;
+static const SIZE_T kPfStratMaxOpenCapBytes = 4096u * sizeof(void*);
+static PfStrategySlot g_pfStratSlots[kPfStratSlotCount];
+
+static PfStrategySlot* AcquirePfStratSlot()
+{
+    for (int i = 0; i < kPfStratSlotCount; ++i) {
+        if (InterlockedCompareExchange(&g_pfStratSlots[i].busy, 1, 0) == 0) {
+            return &g_pfStratSlots[i];
+        }
+    }
+    return NULL;
+}
+
+static void RunPfStrategy(
+    DWORD ctorVA,
+    DWORD objSize,
+    BYTE* pathfindMap,
+    BYTE* request,
+    void* hierBounds,
+    BYTE* debugRec,
+    DWORD dbgStrVA,
+    DWORD dbgLen)
+{
+    typedef void* (__cdecl* EngineAllocFn)(SIZE_T);
+    typedef void* (__thiscall* StratCtorFn)(void*, void*, void*, void*);
+    typedef void  (__thiscall* StratMethodFn)(void*);
+    typedef void* (__thiscall* StratDtorFn)(void*, DWORD);
+    typedef void  (__thiscall* StrAssignCstrFn)(void*, const char*);
+    typedef void  (__thiscall* StrAssignLenFn)(void*, const char*, DWORD);
+
+    PfStrategySlot* slot = AcquirePfStratSlot();
+    BYTE* S = NULL;
+    if (slot) {
+        S = slot->storage;
+        memset(S, 0, sizeof(slot->storage));
+        ((StratCtorFn)ctorVA)(S, pathfindMap, request, hierBounds);
+
+        // Transfer cached Open Heap vector buffer ownership to S before search
+        if (slot->openVecBegin) {
+            *(BYTE**)(S + 0xA8) = slot->openVecBegin;
+            *(BYTE**)(S + 0xAC) = slot->openVecBegin;
+            *(BYTE**)(S + 0xB0) = slot->openVecCap;
+            slot->openVecBegin = NULL;
+            slot->openVecCap   = NULL;
+            InterlockedIncrement(&g_pfStratHeapReuse);
+        }
+    } else {
+        void* mem = ((EngineAllocFn)g_addr->engineAllocVA)(objSize);
+        if (mem) {
+            S = (BYTE*)((StratCtorFn)ctorVA)(mem, pathfindMap, request, hierBounds);
+        }
+        InterlockedIncrement(&g_pfStratPoolFallback);
+    }
+
+    if (debugRec) {
+        if (dbgLen == 0) {
+            ((StrAssignCstrFn)0x004181E0u)(debugRec + 0x74, (const char*)dbgStrVA);
+        } else {
+            ((StrAssignLenFn)0x004CBFB0u)(debugRec + 0x74, (const char*)dbgStrVA, dbgLen);
+        }
+    }
+
+    if (S) {
+        ((StratMethodFn)0x0069B5E0u)(S);
+        ((StratMethodFn)0x0069B6B0u)(S);
+
+        if (slot) {
+            // Reclaim Open Heap backing buffer if within 16 KiB cap
+            BYTE* vb = *(BYTE**)(S + 0xA8);
+            BYTE* vc = *(BYTE**)(S + 0xB0);
+            SIZE_T capBytes = (vb && vc >= vb) ? (SIZE_T)(vc - vb) : 0;
+            if (vb && capBytes > 0 && capBytes <= kPfStratMaxOpenCapBytes) {
+                slot->openVecBegin = vb;
+                slot->openVecCap   = vc;
+                *(BYTE**)(S + 0xA8) = NULL;
+                *(BYTE**)(S + 0xAC) = NULL;
+                *(BYTE**)(S + 0xB0) = NULL;
+            }
+            // flags=0: releases [S+0x68] refcount (and oversized Open Heap if left non-NULL),
+            // without calling engineFree(S)
+            void** vtbl = *(void***)S;
+            ((StratDtorFn)vtbl[0])(S, 0);
+            InterlockedExchange(&slot->busy, 0);
+            InterlockedIncrement(&g_pfStratPoolHits);
+        } else {
+            void** vtbl = *(void***)S;
+            ((StratDtorFn)vtbl[0])(S, 1);
+        }
+    } else if (slot) {
+        InterlockedExchange(&slot->busy, 0);
+    }
+}
+
+static void __cdecl HookedPfJobWorker(BYTE* request, void* hierBounds, BYTE* stage2DebugRec, BYTE* stage1DebugRec)
+{
+    BYTE* pfMgr = *(BYTE**)g_addr->thePathfindMgrVA;
+    BYTE* pfMap = *(BYTE**)(pfMgr + 0x28);
+
+    // Stage 1: hierarchical corridor search when request+0xA4 == 0
+    if (*(DWORD*)(request + 0xA4) == 0) {
+        RunPfStrategy(0x0069B880u, 0xE0u, pfMap, request, hierBounds, stage1DebugRec, 0x00C18D6Cu, 0);
+    }
+
+    // Stage 2: exact strategy dispatch on request+0x08 (all 11 types + default)
+    DWORD stype = *(DWORD*)(request + 0x08);
+    DWORD ctorVA = 0x0069B9A0u;
+    DWORD objSize = 0xE0u;
+    DWORD dbgStrVA = 0x00C18CFCu;
+    DWORD dbgLen = 0x10u;
+
+    switch (stype) {
+        case 0:  ctorVA = 0x0069B9A0u; objSize = 0xE0u; dbgStrVA = 0x00BD60E0u; dbgLen = 0; break;
+        case 1:  ctorVA = 0x0069B740u; objSize = 0xE4u; dbgStrVA = 0x00C18D64u; dbgLen = 0; break;
+        case 3:  ctorVA = 0x0069BA50u; objSize = 0xC8u; dbgStrVA = 0x00C18D5Cu; dbgLen = 0; break;
+        case 4:  ctorVA = 0x0069B940u; objSize = 0xC0u; dbgStrVA = 0x00C18D50u; dbgLen = 0; break;
+        case 5:  ctorVA = 0x0069BA10u; objSize = 0xC8u; dbgStrVA = 0x00C18D48u; dbgLen = 0; break;
+        case 7:  ctorVA = 0x0069B970u; objSize = 0xC8u; dbgStrVA = 0x00C18D38u; dbgLen = 0; break;
+        case 8:  ctorVA = 0x0069B820u; objSize = 0xC0u; dbgStrVA = 0x00C18D28u; dbgLen = 0; break;
+        case 10: ctorVA = 0x0069B850u; objSize = 0xC0u; dbgStrVA = 0x00C18D10u; dbgLen = 0; break;
+        default: break; // cases 2, 6, 9, >10
+    }
+
+    RunPfStrategy(ctorVA, objSize, pfMap, request, hierBounds, stage2DebugRec, dbgStrVA, dbgLen);
+}
+
+static void InstallPfStrategyPoolOpt(BYTE* exe)
+{
+    if (!g_addr->pfJobWorkerRva) return;
+    if (g_addr != &kRetailAddrs || g_peStamp != kRetailAddrs.timeDateStamp) {
+        Log("Feature21 SKIP: requires exact Retail-1.12 TimeDateStamp 0x%08X (got 0x%08X)",
+            kRetailAddrs.timeDateStamp, g_peStamp);
+        return;
+    }
+    BYTE* p = exe + g_addr->pfJobWorkerRva;
+    static const BYTE expWorker[12] = {
+        0x56, 0x8B, 0x74, 0x24, 0x08, 0x83, 0xBE, 0xA4, 0x00, 0x00, 0x00, 0x00
+    };
+    if (!RangeReadable((DWORD)p, 16) || memcmp(p, expWorker, sizeof(expWorker)) != 0) {
+        Log("Feature21 SKIP: PfJobWorker bytes mismatch at %p", p);
+        return;
+    }
+    if (InstallRawJmp(p, (void*)&HookedPfJobWorker, 5)) {
+        Log("Feature21 installed: PfStrategyPoolOpt (8-slot CAS + OpenHeap reuse) @ %p", p);
+    } else {
+        Log("Feature21 install FAILED @ %p", p);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 22: PathBackoff (Phase 4C Tier 2B-1, INI-gated Behavior-Changing)
+//   Hooks 5B callsite at Retail RVA 0x29D8CE (0x0069D8CE: call 0x00698960) inside
+//   0x0069D770 (9 call sites: general segment recalc / target update).
+//   When Queue A occupancy >= PathBackoffQueueMin (default 96), applies a stateless
+//   deterministic (ObjectID, m_frame) gate (1 pass per PathBackoffPeriod frames,
+//   default 8), returning al=1 (ret 8) on skip so BOTH Queue A enqueue (0x00698960)
+//   AND Queue B fallback (0x0069D8D9) are skipped for that call.
+//   Note: Per-frame callers wait at most Period-1 frames; non-every-frame callers
+//   may experience phase aliasing if called at multiples of Period.
+//   Hard-bypassed (fail-closed) whenever TheGameLogic is NULL or in Multiplayer
+//   modes (IsMultiplayerMode).
+// ---------------------------------------------------------------------------
+static DWORD g_pfBackoffOrigVA = 0x00698960u;
+
+static BYTE __fastcall HookedPathBackoffCall(BYTE* ai, void* /*edx*/, DWORD arg1, DWORD arg2)
+{
+    typedef BYTE (__thiscall* OrigRecalcFn)(BYTE*, DWORD, DWORD);
+    OrigRecalcFn origFn = (OrigRecalcFn)g_pfBackoffOrigVA;
+
+    // Fast direct read (no VirtualQuery syscall on hot path); fail-closed if NULL
+    DWORD gl = *(DWORD*)(g_addr->theGameLogicVA);
+    if (!gl) {
+        return origFn(ai, arg1, arg2);
+    }
+    DWORD mode  = *(DWORD*)(gl + 0x148);
+    if (IsMultiplayerMode(mode)) {
+        InterlockedIncrement(&g_pfBackoffMpBypass);
+        if (InterlockedCompareExchange(&g_pfBackoffMpLogged, 1, 0) == 0) {
+            Log("PathBackoff: multiplayer mode=%u detected -> hard-bypassed (pass-through)", mode);
+        }
+        return origFn(ai, arg1, arg2);
+    }
+    DWORD frame = *(DWORD*)(gl + 0x50);
+
+    BYTE* pfMgr = *(BYTE**)g_addr->thePathfindMgrVA;
+    BYTE* pm = pfMgr ? *(BYTE**)(pfMgr + 0x2C) : NULL;
+    if (pm) {
+        DWORD head = *(DWORD*)(pm + 0x824);
+        DWORD tail = *(DWORD*)(pm + 0x828);
+        DWORD occA = (tail - head) & 0x1FFu;
+        LONG prevMax = g_pfBackoffMaxOccA;
+        if ((LONG)occA > prevMax) {
+            g_pfBackoffMaxOccA = (LONG)occA;
+        }
+        if (occA >= (DWORD)g_cfgPathBackoffQueueMin) {
+            BYTE* obj = *(BYTE**)(ai + 0x3C);
+            DWORD objectId = obj ? *(DWORD*)(obj + 0x0C) : 0;
+            if (objectId != 0) {
+                DWORD h = objectId ^ (objectId >> 16);
+                h *= 0x7FEB352Du;
+                h ^= h >> 15;
+                DWORD mask = (DWORD)(g_cfgPathBackoffPeriod - 1);
+                if (((frame + (h & mask)) & mask) != 0) {
+                    InterlockedIncrement(&g_pfBackoffSkip);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    InterlockedIncrement(&g_pfBackoffPass);
+    return origFn(ai, arg1, arg2);
+}
+
+static void InstallPathBackoff(BYTE* exe)
+{
+    if (!g_addr->pfBackoffCallRva) return;
+    if (g_addr != &kRetailAddrs || g_peStamp != kRetailAddrs.timeDateStamp) {
+        Log("Feature22 SKIP: requires exact Retail-1.12 TimeDateStamp 0x%08X (got 0x%08X)",
+            kRetailAddrs.timeDateStamp, g_peStamp);
+        return;
+    }
+    BYTE* callSite = exe + g_addr->pfBackoffCallRva;
+    // Verify 11B context at 0x0069D8CC..0x0069D8D6:
+    //   8B CE                mov ecx, esi
+    //   E8 8D B0 FF FF       call 0x00698960
+    //   84 C0                test al, al
+    //   75 07                jne 0x0069D8DE
+    static const BYTE expCtx[11] = {
+        0x8B, 0xCE, 0xE8, 0x8D, 0xB0, 0xFF, 0xFF, 0x84, 0xC0, 0x75, 0x07
+    };
+    if (!RangeReadable((DWORD)(callSite - 2), 16) || memcmp(callSite - 2, expCtx, sizeof(expCtx)) != 0) {
+        Log("Feature22 SKIP: PathBackoff callsite bytes mismatch at %p", callSite);
+        return;
+    }
+    g_pfBackoffOrigVA = (DWORD)(callSite + 5) + *(DWORD*)(callSite + 1);
+    if (InstallRawCall(callSite, (void*)&HookedPathBackoffCall)) {
+        Log("Feature22 installed: PathBackoff (period=%d qMin=%d, MP-bypassed) @ %p (orig=%p)",
+            g_cfgPathBackoffPeriod, g_cfgPathBackoffQueueMin, callSite, (void*)g_pfBackoffOrigVA);
+    } else {
+        Log("Feature22 install FAILED @ %p", callSite);
     }
 }
 
@@ -7079,6 +7412,7 @@ static DWORD WINAPI InstallerThread(LPVOID)
 
     DWORD peStamp = 0;
     g_addr = SelectGameBuild(exe, &peStamp);
+    g_peStamp = peStamp;
     if (g_addr) {
         Log("Detected RA3 build: %s (TimeDateStamp=0x%08X, exe=%p)", g_addr->name, peStamp, exe);
     } else {
@@ -7162,6 +7496,16 @@ static DWORD WINAPI InstallerThread(LPVOID)
             InstallAStarOpt(exe);
         }
 
+        // Feature 21: PfStrategyPoolOpt (Phase 4C Tier 2A-1 bit-exact strategy & Open Heap pool)
+        if (g_cfgPfStrategyPoolOpt) {
+            InstallPfStrategyPoolOpt(exe);
+        }
+
+        // Feature 22: PathBackoff (Phase 4C Tier 2B-1 INI-gated congestion backoff, MP-bypassed)
+        if (g_cfgPathBackoff) {
+            InstallPathBackoff(exe);
+        }
+
         // Feature 9: DesyncLog multiplayer CRC mismatch forensics + CRC ring buffer
         if (g_cfgDesyncLog) {
             InstallDesyncLogHook(exe);
@@ -7194,9 +7538,9 @@ static DWORD WINAPI InstallerThread(LPVOID)
         if (wd) CloseHandle(wd);
     }
 
-    Log("RA3Fix v4.3 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d astaropt=%d lanfix=%d lanext=%d actpair=%d objflt=%d audiofix=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
+    Log("RA3Fix v4.3 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d astaropt=%d pfpool=%d pfbackoff=%d lanfix=%d lanext=%d actpair=%d objflt=%d audiofix=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
         g_addr ? g_addr->name : "UNKNOWN", exe, g_cfgChainDXVK, g_cfgBindCCD0, g_cfgHighPrio,
-        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgAStarOpt, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
+        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgAStarOpt, g_cfgPfStrategyPoolOpt, g_cfgPathBackoff, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
         g_cfgPerfLog, g_cfgLuaBench, g_cfgAptLog, g_cfgAptCli);
     return 0;
 }

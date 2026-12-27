@@ -1,10 +1,12 @@
 param(
     [string]$Label = "baseline_v430",
     [string]$Scenario = "scenario_g",
-    [int]$AStarOpt = 1,
-    [int]$PfOverlapOpt = 1,
+    [ValidateSet(0,1)][int]$AStarOpt = 1,
+    [ValidateSet(0,1,2)][int]$PfOverlapOpt = 1,
     [string]$MapPattern = "*v2.0__mix*",
-    [switch]$DeployFromRepo
+    [switch]$DeployFromRepo,
+    [ValidateSet(0,1)][int]$PfStrategyPoolOpt = 1,
+    [ValidateSet(0,1)][int]$PathBackoff = 0
 )
 $ErrorActionPreference = 'Stop'
 $S = "$env:USERPROFILE\.agents\skills\winrm-remote-toolkit\scripts"
@@ -23,8 +25,8 @@ try {
         Copy-Item -Path $localDll -Destination "C:\Temp\ra3fix_deploy_d3d9.dll" -ToSession $sess -Force
     }
 
-    Invoke-Command -Session $sess -ArgumentList $Label, $Scenario, $AStarOpt, $PfOverlapOpt, $MapPattern, ($DeployFromRepo.IsPresent), $expectedDllHash -ScriptBlock {
-        param($lbl, $scen, $astar, $pfovl, $mapPat, $deploy, $expHash)
+    Invoke-Command -Session $sess -ArgumentList $Label, $Scenario, $AStarOpt, $PfOverlapOpt, $PfStrategyPoolOpt, $PathBackoff, $MapPattern, ($DeployFromRepo.IsPresent), $expectedDllHash -ScriptBlock {
+        param($lbl, $scen, $astar, $pfovl, $pfpool, $pfbackoff, $mapPat, $deploy, $expHash)
         $ErrorActionPreference = 'Stop'
 
         $gameExePath = 'C:\Games\Red Alert 3\Data\ra3_1.12.game'
@@ -62,23 +64,33 @@ try {
 
         try {
             $t = [Text.Encoding]::UTF8.GetString($origIniBytes)
-            $t = $t -replace '(?m)^PerfLog\s*=\s*\d','PerfLog=1' `
-                    -replace '(?m)^LuaBench\s*=\s*\d','LuaBench=1' `
-                    -replace '(?m)^AptCli\s*=\s*\d','AptCli=1'
+            $t = $t -replace '(?m)^PerfLog\s*=\s*\d+','PerfLog=1' `
+                    -replace '(?m)^LuaBench\s*=\s*\d+','LuaBench=1' `
+                    -replace '(?m)^AptCli\s*=\s*\d+','AptCli=1'
             if ($t -match '(?m)^AStarOpt\s*=') {
-                $t = $t -replace '(?m)^AStarOpt\s*=\s*\d',"AStarOpt=$astar"
+                $t = $t -replace '(?m)^AStarOpt\s*=\s*\d+',"AStarOpt=$astar"
             } else {
                 $t = $t.TrimEnd() + "`r`nAStarOpt=$astar`r`n"
             }
             if ($t -match '(?m)^PfOverlapOpt\s*=') {
-                $t = $t -replace '(?m)^PfOverlapOpt\s*=\s*\d',"PfOverlapOpt=$pfovl"
+                $t = $t -replace '(?m)^PfOverlapOpt\s*=\s*\d+',"PfOverlapOpt=$pfovl"
             } else {
                 $t = $t.TrimEnd() + "`r`nPfOverlapOpt=$pfovl`r`n"
+            }
+            if ($t -match '(?m)^PfStrategyPoolOpt\s*=') {
+                $t = $t -replace '(?m)^PfStrategyPoolOpt\s*=\s*\d+',"PfStrategyPoolOpt=$pfpool"
+            } else {
+                $t = $t.TrimEnd() + "`r`nPfStrategyPoolOpt=$pfpool`r`n"
+            }
+            if ($t -match '(?m)^PathBackoff\s*=') {
+                $t = $t -replace '(?m)^PathBackoff\s*=\s*\d+',"PathBackoff=$pfbackoff"
+            } else {
+                $t = $t.TrimEnd() + "`r`nPathBackoff=$pfbackoff`r`n"
             }
             [IO.File]::WriteAllText($ini, $t, (New-Object System.Text.UTF8Encoding $false))
 
             $hash = (Get-FileHash 'C:\Games\Red Alert 3\Data\d3d9.dll' -Algorithm SHA256).Hash
-            Write-Host "=== BENCH [$lbl] scen=$scen AStarOpt=$astar PfOverlapOpt=$pfovl DLL SHA256: $hash ==="
+            Write-Host "=== BENCH [$lbl] scen=$scen AStarOpt=$astar PfOverlapOpt=$pfovl PfStrategyPoolOpt=$pfpool PathBackoff=$pfbackoff DLL SHA256: $hash ==="
 
             # Locate the target 6P benchmark map deterministically and generate matching Rts:GameInfo + Rts:Map
             $mapsRoot = 'C:\Users\AStation\AppData\Roaming\Red Alert 3\Maps'

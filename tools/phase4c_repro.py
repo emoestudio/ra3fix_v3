@@ -203,6 +203,24 @@ def sample_cpu(duration_s=15.0, target_pid=None):
         fr0 = rd32_strict(gl + 0x50, "frame_start")
         b256 = Counter()
         b4k = Counter()
+        func_hits = Counter()
+        FUNC_RANGES = [
+            (0x009945D0, 0x00994622, "Partition_SiftUp_Max"),
+            (0x00994630, 0x00994686, "Partition_SiftUp_Min"),
+            (0x00994690, 0x009946AE, "Partition_DistHelper1"),
+            (0x009946B0, 0x0099473A, "Partition_DistHelper2"),
+            (0x00994740, 0x0099476A, "Partition_DistSq3D"),
+            (0x00994770, 0x00994814, "Partition_DistHelper3"),
+            (0x00995110, 0x0099518D, "Partition_AdjustHeap_Max"),
+            (0x00995190, 0x0099520D, "Partition_AdjustHeap_Min"),
+            (0x008ED070, 0x008ED35F, "Terrain_getGroundHeight"),
+            (0x006A2350, 0x006A26BA, "PfJobWorker_6A2350"),
+            (0x006B3C90, 0x006B412E, "PfSyncFind_6B3C90"),
+            (0x0069B5E0, 0x0069B6A8, "AStar_Search_69B5E0"),
+            (0x0069B6B0, 0x0069B703, "AStar_Cleanup_69B6B0"),
+            (0x0069D770, 0x0069D8F0, "PfQueueCheck_69D770"),
+            (0x00698960, 0x00698A3E, "PfRecalcSegment_698960"),
+        ]
         total = 0; active = 0
         suspend_fails = 0
         t_start = time.perf_counter()
@@ -220,6 +238,11 @@ def sample_cpu(duration_s=15.0, target_pid=None):
                             addr = eip if m.lower() == "ra3_1.12.game" else rva
                             b256[(m, addr & ~0xFF)] += 1
                             b4k[(m, addr & ~0xFFF)] += 1
+                            if m.lower() == "ra3_1.12.game":
+                                for lo, hi, fname in FUNC_RANGES:
+                                    if lo <= eip < hi:
+                                        func_hits[fname] += 1
+                                        break
                 finally:
                     if k32.ResumeThread(ht) == 0xFFFFFFFF:
                         raise OSError(f"ResumeThread(tid={main_tid}) failed: err={ctypes.get_last_error()}")
@@ -240,6 +263,11 @@ def sample_cpu(duration_s=15.0, target_pid=None):
     print("--- TOP 20 256B BUCKETS (active%) ---")
     for (m, a), c in b256.most_common(20):
         print(f"  {100.0*c/max(active,1):5.2f}%  ({c:4d})  {m}+0x{a:08X}")
+    print("--- EXACT FUNCTION ATTRIBUTION (active%) ---")
+    for lo, hi, fname in FUNC_RANGES:
+        c = func_hits.get(fname, 0)
+        if c > 0:
+            print(f"  {100.0*c/max(active,1):5.2f}%  ({c:4d})  {fname} [0x{lo:08X}..0x{hi:08X})")
 
 def main():
     args = sys.argv[1:]
