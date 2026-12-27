@@ -6776,6 +6776,34 @@ static BYTE __fastcall HookedTeamHas1FC(const BYTE* team, void* /*edx*/)
     return (*(const DWORD*)(p + 0x10) != 0u) ? 1 : 0;
 }
 
+typedef int (__thiscall *PFN_TeamGetRel)(const void* self, const void* otherTeam);
+static PFN_TeamGetRel g_origTeamGetRel = NULL;
+static PFN_TeamGetRel g_playerGetRel   = NULL;
+
+static int __fastcall HookedTeamGetRelationship(const BYTE* team, void* /*edx*/, const void* otherTeam)
+{
+    if (!team || IsBadHeapPtr32((DWORD)team)) {
+        TeamUafLog("getRel-team", team, (DWORD)team);
+        return 1; // NEUTRAL
+    }
+    DWORD f1f8 = *(const DWORD*)(team + 0x1F8);
+    DWORD f1fc = *(const DWORD*)(team + 0x1FC);
+    if (IsBadHeapPtr32(f1f8) || IsBadHeapPtr32(f1fc)) {
+        TeamUafLog("getRel-ptr", team, IsBadHeapPtr32(f1f8) ? f1f8 : f1fc);
+        if (g_playerGetRel) {
+            DWORD proto = *(const DWORD*)(team + 0x04);
+            if (!IsBadHeapPtr32(proto)) {
+                DWORD player = *(const DWORD*)(proto + 0x08);
+                if (!IsBadHeapPtr32(player)) {
+                    return g_playerGetRel((const void*)player, otherTeam);
+                }
+            }
+        }
+        return 1; // NEUTRAL
+    }
+    return g_origTeamGetRel(team, otherTeam);
+}
+
 static void InstallTeamUafFix(BYTE* exe)
 {
     int installed = 0;
@@ -6854,6 +6882,73 @@ static void InstallTeamUafFix(BYTE* exe)
         Log("Feature21D installed: TeamUafFix Module::getTeam (AOB) @ %p", hit3 + 3);
     } else {
         Log("Feature21D SKIP/FAIL: Module::getTeam AOB hits=%d", hits3);
+    }
+
+    // 21E: Team::~Team() poison removal (ROOT CAUSE, unique 23-byte AOB)
+    //   EA left `mov eax, 0xDDDDDDDD` before storing +0x1F8/+0x1FC/+0x10/+0x30
+    //   in Team::~Team(), overwriting the 0 it just wrote and tricking all 38
+    //   inlined `if (team->m_1f8 != 0)` checks into dereferencing freed Team*.
+    //   Patching `B8 DD DD DD DD` -> `31 C0 90 90 90` (`xor eax, eax; nop*3`)
+    //   keeps +0x1F8/+0x1FC zeroed so all 38 inlined sites fall back cleanly.
+    static const BYTE patTeamDtorPoison[23] = {
+        0xB8, 0xDD, 0xDD, 0xDD, 0xDD,
+        0x89, 0x86, 0xF8, 0x01, 0x00, 0x00,
+        0x89, 0x86, 0xFC, 0x01, 0x00, 0x00,
+        0x89, 0x46, 0x10,
+        0x89, 0x46, 0x30
+    };
+    static const char mask23[] = "xxxxxxxxxxxxxxxxxxxxxxx";
+    int hitsDtor = 0;
+    BYTE* hitDtor = AobScanTextUnique(exe, patTeamDtorPoison, mask23, &hitsDtor);
+    if (hitDtor) {
+        DWORD oldProt = 0;
+        if (VirtualProtect(hitDtor, 8, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            static const BYTE zeroEax[5] = { 0x31, 0xC0, 0x90, 0x90, 0x90 };
+            memcpy(hitDtor, zeroEax, 5);
+            VirtualProtect(hitDtor, 8, oldProt, &oldProt);
+            FlushInstructionCache(GetCurrentProcess(), hitDtor, 8);
+            installed++;
+            Log("Feature21E installed: TeamUafFix Team::~Team poison->0 (AOB) @ %p", hitDtor);
+        } else {
+            Log("Feature21E install FAILED (VirtualProtect) @ %p", hitDtor);
+        }
+    } else {
+        Log("Feature21E SKIP/FAIL: Team::~Team poison AOB hits=%d", hitsDtor);
+    }
+
+    // 21F: Team::getRelationship guard (unique 24-byte AOB, Retail + Steam)
+    static const BYTE patTeamGetRel[24] = {
+        0x83, 0xEC, 0x08,
+        0x53,
+        0x8B, 0xD9,
+        0x8B, 0x83, 0xF8, 0x01, 0x00, 0x00,
+        0x83, 0x78, 0x10, 0x00,
+        0x56, 0x57,
+        0x8B, 0x7C, 0x24, 0x18,
+        0x74, 0x38
+    };
+    static const char mask24[] = "xxxxxxxxxxxxxxxxxxxxxxxx";
+    int hitsRel = 0;
+    BYTE* hitRel = AobScanTextUnique(exe, patTeamGetRel, mask24, &hitsRel);
+    if (hitRel) {
+        if (RangeReadable((DWORD)(hitRel + 0x92), 16) &&
+            hitRel[0x92] == 0x8B && hitRel[0x93] == 0x53 && hitRel[0x94] == 0x04 &&
+            hitRel[0x99] == 0xE8) {
+            INT32 rel32 = *(const INT32*)(hitRel + 0x9A);
+            DWORD playerRelAddr = (DWORD)(hitRel + 0x99 + 5 + rel32);
+            if (IsAddrInExeCode(exe, playerRelAddr)) {
+                g_playerGetRel = (PFN_TeamGetRel)playerRelAddr;
+            }
+        }
+        if (InstallInlineHook(hitRel, (void*)&HookedTeamGetRelationship, 6, (void**)&g_origTeamGetRel)) {
+            installed++;
+            Log("Feature21F installed: TeamUafFix Team::getRelationship (AOB) @ %p (playerRel=%p)",
+                hitRel, (void*)g_playerGetRel);
+        } else {
+            Log("Feature21F install FAILED @ %p", hitRel);
+        }
+    } else {
+        Log("Feature21F SKIP/FAIL: Team::getRelationship AOB hits=%d", hitsRel);
     }
     (void)installed;
 }
