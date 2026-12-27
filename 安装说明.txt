@@ -1,0 +1,45 @@
+RA3Fix v4.3 4K 性能优化、局域网修复与防崩补丁包 — 安装与使用说明
+====================================================================
+适用版本：Red Alert 3 v1.12（自动识别零售/Origin 版与 Steam 版）+ 日冕 Mod (Corona 3.259)
+文件校验：d3d9.dll (195,072 字节)
+SHA-256：C4F3D997ACDA893A2364B4ED7D2B174169EE4071E6E5B5E32E42F9105240BD9F
+
+一、安装步骤
+1. 打开你的红警 3 游戏目录中的 Data 文件夹（里面能看到 RA3_1.12.game）。
+   示例路径：D:\Games\Red Alert 3\Data\ 或 Steam\steamapps\common\Command and Conquer Red Alert 3\Data\
+2. 如果 Data 文件夹里原本已经有 d3d9.dll（例如以前装过 DXVK）：
+   - 如果原 d3d9.dll 是 DXVK，请先把它改名为 d3d9_dxvk.dll（RA3Fix 会自动链式加载它）。
+   - 如果 Data 文件夹里没有 d3d9_dxvk.dll，也完全没关系，RA3Fix 会自动回退到系统原生 D3D9。
+3. 将本压缩包内的两个文件直接复制到 Data 文件夹：
+   - d3d9.dll
+   - RA3Fix.ini（由 RA3Fix.ini.template 重命名）
+4. 不要替换或删除系统目录的 dbghelp.dll；本补丁已自动优先加载系统自带的新版 System32\dbghelp.dll。
+5. 如果联机使用日冕战网，请务必“先打开日冕战网客户端，再启动游戏”。
+
+二、CPU 绑核与跨机兼容配置（RA3Fix.ini）
+本补丁无本机硬编码依赖，所有硬件与网络策略均可在 RA3Fix.ini 中调整：
+- BindCCD0=1（默认开启）：自动识别当前电脑 CPU 拓扑（单组 ≤32 逻辑核下生效，>32 线程或多组自动交还系统调度）：
+  * Intel 12/13/14 代 / Core Ultra 大小核：自动绑定到 P-Core 大核；
+  * AMD 多 CCD / 3D V-Cache（如 7900X / 7945HX / 7950X / 7950X3D / 9950X3D）：优先绑定最大 L3 缓存域（如 X3D 的 96 MiB 3D V-Cache CCD），容量相同时选 CCD0；
+  * 单 L3 处理器（如 5600 / 7800X3D / 9800X3D）：自动跳过绑核，不干预系统调度。
+- AffinityMask=0（默认 0=自动）：如需手动指定核心掩码，可填十六进制（如 0x0FFF / 0xFFFF）或十进制，非零值优先覆盖 BindCCD0。
+- LanNicFix=1 / LanFilterVirtual=1 / LanBindIP=：自动屏蔽虚拟网卡（Tailscale/WSL/VMware/VPN 等）并优先物理局域网网卡；如有多张物理网卡，可在 LanBindIP= 后手动指定本机局域网 IP。
+- ChainDXVK=1：自动链式加载同目录 d3d9_dxvk.dll；没有时自动回退系统原生 D3D9，也可设 0 强制原生 D3D9。
+
+三、验证安装是否生效
+正常启动一次游戏（到主菜单即可退出），打开 Data 文件夹下的 RA3Fix.log，看到末尾出现：
+  RA3Fix v4.3 ready. build=Retail-1.12（或 Steam-1.12）
+  且看到 Auto BindCCD0、SapPairOpt、ActivePairOpt、ObjFilterOpt、AudioNullFix、LanNicFix、LanExtRule 均已就绪，即表示生效。
+
+四、联机注意事项（重要）
+1. 联机双方（或全部玩家）请使用完全相同版本的 d3d9.dll（零售版与 Steam 版可直接使用同一份 DLL 互联），并保持优化与锁步相关开关为默认一致。
+2. 请不要修改默认的调试项（PerfLog=0、LuaBench=0、AptLog=0、AptCli=0），联机对局中即使误开也会被自动拦截。
+
+五、如果联机遇到不同步（Desync）、闪退或卡死，请把这些文件发回来
+都在 Red Alert 3\Data\ 目录下：
+1. RA3Fix.log             （主日志：含硬件拓扑、版本识别、崩溃、退出码、VA 内存水位、不同步触发标记）
+2. RA3Fix_desync_crc.log  （不同步发生时自动导出的最近 256 帧 CRC 历史 + 浮点状态字 MXCSR/x87CW）
+3. RA3Fix_hang.log        （游戏卡死超过 20 秒时自动记录的主线程双采样堆栈位置）
+4. RA3Fix_*.dmp           （发生崩溃或异常退出时生成的轻量 MiniDump 文件）
+
+（如果是联机不同步，请尽量把双方电脑的 RA3Fix_desync_crc.log 和 RA3Fix.log 一起发回来，可直接精确定位到第一帧分歧点。）

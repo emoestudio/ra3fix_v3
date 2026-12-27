@@ -2271,9 +2271,9 @@ static void ComputeMagicU32(DWORD d, DWORD* outM, BYTE* outS, BYTE* outAdd, BYTE
 
 static __forceinline DWORD FastModU32(DWORD key, DWORD d)
 {
-    if (d == 0) return key % d;
-    if ((d & (d - 1)) == 0) return key & (d - 1);
-    // Direct-mapped 64-entry cache: O(1) lookup, zero loop, zero atomic storm on collision
+    // Direct-mapped 64-entry cache checked FIRST: only non-pow2 divisors (d > 1)
+    // are cached, so a hit guarantees d > 1 and skips d==0 / pow2 / isPow2 branches
+    // on the prime-bucket hot path without polluting slots with power-of-2 divisors.
     FastDivSlot* slot = &g_fastDivCache[(d * 2654435761u) >> 26];
     LONG st = slot->state;
     if (st == 2 && slot->d == d) {
@@ -2283,6 +2283,8 @@ static __forceinline DWORD FastModU32(DWORD key, DWORD d)
             : (t >> slot->s);
         return key - q * d;
     }
+    if (d == 0) return 0; // caller guards bucketCount == 0; avoid UB / #DE
+    if ((d & (d - 1)) == 0) return key & (d - 1);
     if (st == 0 && InterlockedCompareExchange(&slot->state, 1, 0) == 0) {
         DWORD m = 0; BYTE s = 0, add = 0, isPow2 = 0;
         ComputeMagicU32(d, &m, &s, &add, &isPow2);
@@ -2304,6 +2306,11 @@ static HashIter32* __fastcall FastHashFind(void* self, void* /*edx*/, HashIter32
     DWORD key = *keyPtr;
     DWORD bucketCount = *(DWORD*)((BYTE*)self + 8);
     void** buckets = *(void***)((BYTE*)self + 4);
+    if (bucketCount == 0) {
+        outIter->node = buckets ? *buckets : NULL;
+        outIter->bucket = buckets;
+        return outIter;
+    }
     DWORD idx = FastModU32(key, bucketCount);
     void** bptr = buckets + idx;
     BYTE* node = (BYTE*)(*bptr);
@@ -2770,22 +2777,19 @@ struct PfOverlapCtx {
     BYTE  pad[3];
 };
 
-struct PfMemoEntry {
+struct __declspec(align(64)) PfMemoEntry {
     volatile DWORD gen; // 0 = empty; always odd when populated
     DWORD gridPtr;
-    DWORD cx;
-    DWORD cy;
-    DWORD sx;
-    DWORD sy;
-    DWORD angleBits;
-    DWORD layer;
-    DWORD ownerLayer;
-    DWORD otherObj;
     BYTE  found;
-    BYTE  pad[3];
+    BYTE  pad0[3];
+    DWORD pad1;
+    // 16-byte aligned 8-DWORD key: [cx, cy, sx, sy, angleBits, layer, ownerLayer, otherObj]
+    DWORD key[8];
+    DWORD pad2[4];
 };
+typedef char PfMemoEntry_SizeCheck[(sizeof(PfMemoEntry) == 64) ? 1 : -1];
 
-static const DWORD PF_MEMO_SIZE = 16384; // 704 KB in .bss
+static const DWORD PF_MEMO_SIZE = 16384; // 1 MB, 64B cache-line aligned (zero line straddling, identical eviction to v4.3)
 static PfMemoEntry g_pfMemoTable[PF_MEMO_SIZE];
 
 typedef void (__cdecl *PFN_CheckGoalOverlap)(
@@ -2927,18 +2931,18 @@ static void __cdecl HookedCheckGoalOverlap(
     h ^= h >> 13;
 
     PfMemoEntry& e = g_pfMemoTable[h & (PF_MEMO_SIZE - 1)];
-    if (e.gen == gen &&
-        e.gridPtr == gridPtr &&
-        e.cx == cx && e.cy == cy &&
-        e.sx == sx && e.sy == sy &&
-        e.angleBits == angleBits &&
-        e.layer == layer &&
-        e.ownerLayer == ownerLayer &&
-        e.otherObj == otherObj &&
-        g_pfCellGen == gen) {
-        g_pfMemoHits++;
-        if (e.found) ctx->found = 1;
-        return;
+    if (e.gen == gen && e.gridPtr == gridPtr) {
+        __m128i k0 = _mm_set_epi32((int)sy, (int)sx, (int)cy, (int)cx);
+        __m128i k1 = _mm_set_epi32((int)otherObj, (int)ownerLayer, (int)layer, (int)angleBits);
+        __m128i d0 = _mm_xor_si128(_mm_load_si128((const __m128i*)&e.key[0]), k0);
+        __m128i d1 = _mm_xor_si128(_mm_load_si128((const __m128i*)&e.key[4]), k1);
+        __m128i diff = _mm_or_si128(d0, d1);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(diff, _mm_setzero_si128())) == 0xFFFF &&
+            g_pfCellGen == gen) {
+            g_pfMemoHits++;
+            if (e.found) ctx->found = 1;
+            return;
+        }
     }
 
     g_pfMemoMisses++;
@@ -2949,18 +2953,18 @@ static void __cdecl HookedCheckGoalOverlap(
     if (prevFound) ctx->found = 1;
 
     if (g_pfCellGen == gen) {
-        e.gen        = 0;
-        e.gridPtr    = gridPtr;
-        e.cx         = cx;
-        e.cy         = cy;
-        e.sx         = sx;
-        e.sy         = sy;
-        e.angleBits  = angleBits;
-        e.layer      = layer;
-        e.ownerLayer = ownerLayer;
-        e.otherObj   = otherObj;
-        e.found      = resFound;
-        e.gen        = gen;
+        e.gen     = 0;
+        e.gridPtr = gridPtr;
+        e.key[0]  = cx;
+        e.key[1]  = cy;
+        e.key[2]  = sx;
+        e.key[3]  = sy;
+        e.key[4]  = angleBits;
+        e.key[5]  = layer;
+        e.key[6]  = ownerLayer;
+        e.key[7]  = otherObj;
+        e.found   = resFound;
+        e.gen     = gen;
     }
 }
 
@@ -5710,8 +5714,13 @@ static void __fastcall ActPairProcessCollisions(void* bp, void* /*edx*/)
 
         ActivePairNode* nodes = st->nodes;
         BYTE* states = st->states;
+        const __m128i vIgnore = _mm_set1_epi8(2);
         DWORD i = 0;
         while (i < st->count) {
+            while (i + 16u <= st->count &&
+                   _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i*)(states + i)), vIgnore)) == 0xFFFF) {
+                i += 16u;
+            }
             while (i + 4u <= st->count && *(const DWORD*)(states + i) == 0x02020202u) {
                 i += 4u;
             }
@@ -5719,6 +5728,9 @@ static void __fastcall ActPairProcessCollisions(void* bp, void* /*edx*/)
             BYTE s = states[i];
             if (s >= 2u) { i++; continue; }
 
+            if (i + 2u < st->count) {
+                _mm_prefetch((const char*)&nodes[i + 2u], _MM_HINT_T0);
+            }
             ActivePairNode* n = &nodes[i];
             DWORD* bA = (DWORD*)n->bodyA;
             DWORD* bB = (DWORD*)n->bodyB;

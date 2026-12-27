@@ -10,18 +10,18 @@
 - **Phase 2 — BroadPhase 碰撞表 #2 优化 (`ActivePairOpt=1`)**：65,536 桶雪崩哈希 + 64B 缓存行致密数组 + L1 并行 `states[]` 4 宽快跳，彻底消除 22%–25% CPU 热点，4K UltraHigh 实测帧率 **+45%～+51%**，1% Low **+65%～+220%**。
 - **Phase 3A — 局域网多网卡发现修复 (`LanNicFix=1`)**：Hook `ws2_32!gethostbyname` / `sendto` / `bind`，自动屏蔽虚拟网卡（Tailscale/WSL/Hyper-V/VMware/VPN 等）、优先物理局域网网卡并将 `255.255.255.255` 广播定向到目标子网；配套 `tools/ra3_lan_cli.py` 与 `tools/run_lan_closedloop.ps1` 实现零点击双机联机闭环（实测 6h46m / 368,000+ 帧 `desync = 0`）。
 - **Phase 3B — 局域网日冕扩展模式同步 (`LanExtRule=1`)**：将日冕战网扩展规则（`DisableSuperWeapon` / `CoronaPVE` / `ScatterOre` / `CheatMultiplier` / `AICheatMultiplier`）引入局域网大厅，通过 48 字节 `RA3EXTR1` UDP 边带协议在 8086–8093 广播中自动同步，严格加锁 `EnhancerCorona.dll` 内部 `std::mutex (0x47345C)` 并在解锁后刷新缓存全局量（`0x47A71C`/`0x47A7A4`），`frame > 0` 硬冻结保证联机锁步安全。
-- **Phase 4 — SSE2 对象过滤器加速 (`ObjFilterOpt=1`)**：对 `ObjectFilter` 热路径（`0x004DC740` / `0x004D9280` / `0x004E39C0`：`KindOf`/`Status`/`TestObject`）实施锁步等价 SSE2 向量化；4K 380 单位混战稳锁 **30.19–30.30 FPS**（p50 33.0 ms, p99 34.0 ms）。
+- **Phase 4 / 4B — SSE2 对象过滤器加速 (`ObjFilterOpt=1`) + 热路径微优化**：对 `ObjectFilter` 热路径（`0x004DC740` / `0x004D9280` / `0x004E39C0`：`KindOf`/`Status`/`TestObject`）实施锁步等价 SSE2 向量化，并在 Phase 4B 为 `ActivePairOpt`（16 宽 SSE2 `states[]` 快跳 + `_mm_prefetch`）、`PathfindOverlapOpt`（64B 缓存行对齐 + SSE2 8-DWORD 键比对，99.4% 命中率）与 `HashLookupOpt`（非 2 次幂除数缓存 + `bucketCount==0` 保护）完成零锁步风险微调；4K 380 单位混战稳锁 **30.19–30.30 FPS**，660 单位超重压场景提升至 **18.04–18.69 FPS**（p50 `65.95–67.34 ms`，p99 `74.70–88.26 ms`）。
 
 ## 2. 目录结构与核心文件
 
 | 文件 | 用途 |
 | :--- | :--- |
-| `d3d9proxy.cpp` | 核心代理 DLL 源码（x86, MSVC `/O2 /MT /LD`，v4.2），输出 `d3d9.dll` |
+| `d3d9proxy.cpp` | 核心代理 DLL 源码（x86, MSVC `/O2 /MT /LD`，v4.3），输出 `d3d9.dll`（195,072 字节） |
 | `d3d9.def` | 导出表（`Direct3DCreate9`, `Direct3DCreate9Ex`） |
-| `build.ps1` | 一键编译脚本（VS2022 MSVC 14.44 x86 + WinSDK 10.0.26100.0） |
+| `build.ps1` | 一键编译脚本（自动探测 VS2022 Community / VS2019 BuildTools x86） |
 | `tools/ra3_lan_cli.py` | 局域网双机监听、伪 Peer 广播与 `RA3EXTR1` 扩展规则发包/校验 CLI |
 | `RA3Fix.ini.template` | 配置文件模板（部署至 `<RA3>\Data\RA3Fix.ini`） |
-| `RA3Fix_v4.2_MP_Patch.zip` | 面向联机好友分发的干净补丁包（`d3d9.dll` + `RA3Fix.ini` + `安装说明.txt` + `ra3_lan_cli.py`） |
+| `RA3Fix_v4.3_MP_Patch.zip` | 面向联机好友分发的干净补丁包（`d3d9.dll` + `RA3Fix.ini` + `安装说明.txt` + `README.md` + `CHANGELOG.md`） |
 | `CHANGELOG.md` / `docs/ARCHITECTURE.md` | 完整版本变更记录、Hook 地址表、4K A/B 数据与审计签收记录 |
 | `REVERSE_ENGINEERING.md` | 逆向地址表、汇编证据、`AptCli` 协议与联机锁步审计 |
 
