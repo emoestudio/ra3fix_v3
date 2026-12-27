@@ -78,6 +78,7 @@ static int g_cfgActivePairOpt = 1;
 static int g_cfgObjFilterOpt = 1;
 static int g_cfgAudioNullFix = 1;
 static int g_cfgTeamUafFix = 1;
+static int g_cfgObjLookupNullFix = 1;
 static int g_cfgDesyncLog = 1;
 static int g_cfgCrashDiag = 1;
 static int g_cfgHangWatchdogSec = 20;
@@ -257,6 +258,7 @@ static void LoadConfig()
     g_cfgObjFilterOpt       = GetPrivateProfileIntA("RA3Fix", "ObjFilterOpt", 1, ini);
     g_cfgAudioNullFix       = GetPrivateProfileIntA("RA3Fix", "AudioNullFix", 1, ini);
     g_cfgTeamUafFix         = GetPrivateProfileIntA("RA3Fix", "TeamUafFix", 1, ini);
+    g_cfgObjLookupNullFix   = GetPrivateProfileIntA("RA3Fix", "ObjLookupNullFix", 1, ini);
     g_cfgDesyncLog          = GetPrivateProfileIntA("RA3Fix", "DesyncLog", 1, ini);
     g_cfgCrashDiag          = GetPrivateProfileIntA("RA3Fix", "CrashDiag", 1, ini);
     g_cfgHangWatchdogSec    = GetPrivateProfileIntA("RA3Fix", "HangWatchdogSec", 20, ini);
@@ -6953,6 +6955,86 @@ static void InstallTeamUafFix(BYTE* exe)
     (void)installed;
 }
 
+// ---------------------------------------------------------------------------
+// Feature 22: ObjLookupNullFix (AOB-scanned NULL guard @ 0x00883FEC)
+//   Fixes late-game crash reading [edi+0x374] (0x00000374) when iterating a
+//   player's ObjectID list ([ebp+0x12F4..0x12F8]) and findObjectByID() returns
+//   NULL for an already-destroyed object (or id == 0).
+//   100% lockstep-safe: only triggers on EDI == NULL / bad ptr that would
+//   otherwise immediately raise 0xC0000005.
+// ---------------------------------------------------------------------------
+static DWORD g_objLookupResumeAddr = 0;
+static DWORD g_objLookupSkipAddr   = 0;
+static volatile LONG g_objLookupNullPrevented = 0;
+
+static void __stdcall ObjLookupNullLog(DWORD badObj, DWORD badSub)
+{
+    LONG n = InterlockedIncrement(&g_objLookupNullPrevented);
+    if (n <= 5 || (n % 100) == 0) {
+        Log("Feature22 ObjLookupNullFix: prevented NULL deref (obj=%p, sub374=%p, #%ld)",
+            (void*)badObj, (void*)badSub, n);
+    }
+}
+
+static void __declspec(naked) ObjLookupNullDetour()
+{
+    __asm {
+        test edi, edi
+        jz   short skip_null
+        cmp  edi, 0x10000
+        jb   short skip_null
+        mov  ecx, [edi + 0x374]
+        test ecx, ecx
+        jz   short skip_sub_null
+        cmp  ecx, 0x10000
+        jb   short skip_sub_null
+        jmp  dword ptr [g_objLookupResumeAddr]
+    skip_null:
+        pushad
+        push 0
+        push edi
+        call ObjLookupNullLog
+        popad
+        jmp  dword ptr [g_objLookupSkipAddr]
+    skip_sub_null:
+        pushad
+        push ecx
+        push edi
+        call ObjLookupNullLog
+        popad
+        jmp  dword ptr [g_objLookupSkipAddr]
+    }
+}
+
+static void InstallObjLookupNullFix(BYTE* exe)
+{
+    static const BYTE patObjLookup[22] = {
+        0x8B, 0x8F, 0x74, 0x03, 0x00, 0x00, // mov ecx, [edi+0x374]
+        0x8B, 0x01,                         // mov eax, [ecx]
+        0x8B, 0x90, 0xCC, 0x01, 0x00, 0x00, // mov edx, [eax+0x1CC]
+        0xFF, 0xD2,                         // call edx
+        0x8B, 0xF0,                         // mov esi, eax
+        0x85, 0xF6,                         // test esi, esi
+        0x74, 0x1C                          // je +0x1C (-> hit + 0x32)
+    };
+    static const char mask22[] = "xxxxxxxxxxxxxxxxxxxxxx";
+    int hits = 0;
+    BYTE* hit = AobScanTextUnique(exe, patObjLookup, mask22, &hits);
+    if (!hit) {
+        Log("Feature22 SKIP: ObjLookupNullFix AOB scan failed (hits=%d)", hits);
+        return;
+    }
+
+    g_objLookupResumeAddr = (DWORD)(hit + 6);
+    g_objLookupSkipAddr   = (DWORD)(hit + 0x32);
+    if (InstallRawJmp(hit, (void*)&ObjLookupNullDetour, 6)) {
+        Log("Feature22 installed: ObjLookupNullFix (AOB) @ %p (resume=%p, skip=%p)",
+            hit, (void*)g_objLookupResumeAddr, (void*)g_objLookupSkipAddr);
+    } else {
+        Log("Feature22 install FAILED @ %p", hit);
+    }
+}
+
 static const GameBuildAddrs* SelectGameBuild(BYTE* exe, DWORD* stampOut)
 {
     DWORD stamp = 0;
@@ -7447,6 +7529,11 @@ static DWORD WINAPI InstallerThread(LPVOID)
         InstallTeamUafFix(exe);
     }
 
+    // Feature 22: ObjLookupNullFix (AOB-scanned findObjectByID NULL guard; Retail + Steam universal)
+    if (g_cfgObjLookupNullFix) {
+        InstallObjLookupNullFix(exe);
+    }
+
     // Feature 10: CrashDiag + MiniDump + 32-bit VA watermark + HangWatchdog
     if (g_cfgCrashDiag) {
         ULONG guar = 65536;
@@ -7463,9 +7550,9 @@ static DWORD WINAPI InstallerThread(LPVOID)
         if (wd) CloseHandle(wd);
     }
 
-    Log("RA3Fix v4.3 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d astaropt=%d lanfix=%d lanext=%d actpair=%d objflt=%d audiofix=%d teamfix=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
+    Log("RA3Fix v4.3 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d astaropt=%d lanfix=%d lanext=%d actpair=%d objflt=%d audiofix=%d teamfix=%d objnull=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
         g_addr ? g_addr->name : "UNKNOWN", exe, g_cfgChainDXVK, g_cfgBindCCD0, g_cfgHighPrio,
-        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgAStarOpt, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgTeamUafFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
+        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgAStarOpt, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgTeamUafFix, g_cfgObjLookupNullFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
         g_cfgPerfLog, g_cfgLuaBench, g_cfgAptLog, g_cfgAptCli);
     return 0;
 }

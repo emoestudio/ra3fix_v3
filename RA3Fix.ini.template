@@ -66,3 +66,5 @@ ObjFilterOpt=1
 AudioNullFix=1
 ; 1 = TeamUafFix (dangling freed Team* guard in Object::getTeam / Team::has1F8 / has1FC; fixes 0x0087AC68 / 0x0083CBB8 0xDDDDDDED crash)
 TeamUafFix=1
+; 1 = ObjLookupNullFix (AOB-scanned NULL guard after findObjectByID @ 0x00883FEC; fixes 0x00000374 crash on destroyed ObjectIDs)
+ObjLookupNullFix=1

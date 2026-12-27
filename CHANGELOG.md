@@ -13,6 +13,9 @@ Target: Command & Conquer: Red Alert 3 v1.12 (`RA3_1.12.game` — Retail/Origin 
   - Fixes the engine `Team*` Use-After-Free crash in `Team::has1F8` (Steam `0x0087AC68` / Retail `0x0083CBB8`) and `Team::getRelationship` (Steam `0x00889C3C`) reading `0xDDDDDDED` on script-heavy maps (e.g., Zion).
   - **Root-cause fix (`21E`)**: Patches `Team::~Team()` (`0x0088CCA5` on Steam, unique 23-byte AOB) from `mov eax, 0xDDDDDDDD` to `xor eax, eax; nop*3` so freed `Team` memory keeps `+0x1F8/+0x1FC` zeroed instead of poisoned with `0xDDDDDDDD`, fixing all **38 inlined** `if (team->m_1f8 != 0)` sites across `RA3_1.12.game` in one stroke.
   - **Defense-in-depth (`21A–21D`, `21F`)**: Guards `Object::getTeam()`, inlined `Module::getTeam()`, `Team::has1F8`, `Team::has1FC`, and `Team::getRelationship()` (falling back cleanly to `Player::getRelationship` / `NEUTRAL`). Zero lockstep impact on normal frames.
+- **Feature 22 (`ObjLookupNullFix=1`, pure `.text` AOB scan)**:
+  - Fixes the late-game NULL-pointer dereference reading `0x00000374` (`RA3_1.12.game+0x00483FEC` on Steam) when iterating a player's `ObjectID` list (`[ebp+0x12F4..0x12F8]`) and `TheGameLogic->findObjectByID()` returns `NULL` for an already-destroyed object (`EDI == 0`).
+  - Locates the dereference site uniquely via 22-byte AOB signature and skips cleanly to the loop's existing continue label (`hit + 0x32`). Zero lockstep impact on normal frames.
 - **Universal Topology-Aware CPU Affinity (`BindCCD0=1` + `AffinityMask=0`, `68bb938`)**:
   - Replaced legacy hardcoded `0xFFFF` (`cpus >= 24`) with `ApplyCpuAffinity()` using `GetLogicalProcessorInformationEx` + `GetProcessGroupAffinity` (strict fail-closed on >32 logical CPUs or multi-group CPUs):
     - Optional manual `AffinityMask` (hex `0xFFFF`/`0x0FFF` or decimal) overrides auto mode, intersected with current process affinity; invalid/truncated values skip pinning.
