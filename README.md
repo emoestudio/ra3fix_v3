@@ -1,12 +1,14 @@
-# RA3Fix v4.2 — Red Alert 3 (1.12) + Corona Mod 4K 性能优化、局域网修复与扩展规则同步
+# RA3Fix v4.3 — Red Alert 3 (1.12 零售/Steam 双版) + Corona Mod 4K 性能优化、局域网修复与扩展规则同步
 
-本工作区（`D:\MyProjects\AI\0_Workbench\ra3fix_v3\`）面向 **Red Alert 3 v1.12.3444.25830 + 日冕 Mod (Corona 3.259)**，通过 `d3d9.dll` 代理层实现 4K 超高画质大兵团性能优化、崩溃防护、DXVK 链式加载、局域网多网卡修复、局域网日冕扩展模式规则同步、大厅/房间内 CLI 指令注入与 Lua 压测，并经独立安全/ABI/锁步审计（Kimi k3.2 flash high）签收通过（**0 P0 / 0 P1**）。
+本工作区（`D:\MyProjects\AI\0_Workbench\ra3fix_v3\`）面向 **Red Alert 3 v1.12（自动识别 Retail/Origin `0x4A53BB67` 与 Steam `0x50185C01` 双版本）+ 日冕 Mod (Corona 3.259)**，通过 `d3d9.dll` 代理层实现 4K 超高画质大兵团性能优化、双防崩保护、拓扑自适应 CPU 绑核、DXVK 链式加载、局域网多网卡修复、局域网日冕扩展模式规则同步、零点击 CLI 联机与 Lua 压测，并经 **Kimi k3.2 flash high + GPT low 双重独立审计** 签收通过（**0 P0 / 0 P1**）。
 
-## 1. 核心特性总览（v4.2）
+## 1. 核心特性总览（v4.3）
 
+- **双版本自动识别 + 音频空指针防崩 (`AudioNullFix=1`)**：自动匹配 Retail/Origin 与 Steam 版 `RA3_1.12.game` 地址表（同一份 `d3d9.dll` 跨平台联机锁步一致）；新增纯 `.text` AOB 特征定位的 `rw::audio` 异步流空指针防崩（Feature 19）。
+- **通用拓扑自适应 CPU 绑核 (`BindCCD0=1` + `AffinityMask=0`)**：使用 `GetLogicalProcessorInformationEx` + `GetProcessGroupAffinity` 动态识别拓扑（单组 ≤32 逻辑核下生效，>32 线程或多组自动交还 OS 调度）：Intel 大小核自动绑 P-Core；AMD 多 CCD / 3D V-Cache 优先绑最大 L3 域（如 7950X3D/9950X3D 的 96 MiB 3D V-Cache CCD），同容量确定性选 CCD0；单 L3 CPU（如 5600/7800X3D/9800X3D）自动跳过；支持 `AffinityMask` 手动十六进制/十进制覆盖。
 - **Phase 1 — 寻路、碰撞表 #1 与内存分配器优化**：`SapPairOpt`（262,144 桶 Hash 替代 `0x00997C40` 84% CPU 瓶颈）、`AllocBinOpt`（O(1) 大块分配）、`PathfindOpt` + `PathfindOverlapOpt`（`CheckGoalOverlap` 12 处写入口代际缓存，命中率 99.2%）。
 - **Phase 2 — BroadPhase 碰撞表 #2 优化 (`ActivePairOpt=1`)**：65,536 桶雪崩哈希 + 64B 缓存行致密数组 + L1 并行 `states[]` 4 宽快跳，彻底消除 22%–25% CPU 热点，4K UltraHigh 实测帧率 **+45%～+51%**，1% Low **+65%～+220%**。
-- **Phase 3A — 局域网多网卡发现修复 (`LanNicFix=1`)**：Hook `ws2_32!gethostbyname` / `sendto` / `bind`，自动屏蔽虚拟网卡（Tailscale/WSL/Hyper-V/VMware/VPN 等）、优先物理局域网网卡并将 `255.255.255.255` 广播定向到目标子网；配套 `tools/ra3_lan_cli.py` 支持双机实测与 CLI 建房。
+- **Phase 3A — 局域网多网卡发现修复 (`LanNicFix=1`)**：Hook `ws2_32!gethostbyname` / `sendto` / `bind`，自动屏蔽虚拟网卡（Tailscale/WSL/Hyper-V/VMware/VPN 等）、优先物理局域网网卡并将 `255.255.255.255` 广播定向到目标子网；配套 `tools/ra3_lan_cli.py` 与 `tools/run_lan_closedloop.ps1` 实现零点击双机联机闭环（实测 6h46m / 368,000+ 帧 `desync = 0`）。
 - **Phase 3B — 局域网日冕扩展模式同步 (`LanExtRule=1`)**：将日冕战网扩展规则（`DisableSuperWeapon` / `CoronaPVE` / `ScatterOre` / `CheatMultiplier` / `AICheatMultiplier`）引入局域网大厅，通过 48 字节 `RA3EXTR1` UDP 边带协议在 8086–8093 广播中自动同步，严格加锁 `EnhancerCorona.dll` 内部 `std::mutex (0x47345C)` 并在解锁后刷新缓存全局量（`0x47A71C`/`0x47A7A4`），`frame > 0` 硬冻结保证联机锁步安全。
 - **Phase 4 — SSE2 对象过滤器加速 (`ObjFilterOpt=1`)**：对 `ObjectFilter` 热路径（`0x004DC740` / `0x004D9280` / `0x004E39C0`：`KindOf`/`Status`/`TestObject`）实施锁步等价 SSE2 向量化；4K 380 单位混战稳锁 **30.19–30.30 FPS**（p50 33.0 ms, p99 34.0 ms）。
 

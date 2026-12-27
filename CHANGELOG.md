@@ -2,13 +2,22 @@
 
 Target: Command & Conquer: Red Alert 3 v1.12 (`RA3_1.12.game` — Retail/Origin & Steam dual-build auto-detection) + Corona Mod 3.259 (`EnhancerCorona.dll`).
 
-## v4.3 (2026-12-26) — Dual-Build Steam/Retail Unlock + Feature 19 (`AudioNullFix`)
+## v4.3 (2026-12-27) — Dual-Build Steam/Retail Unlock, `AudioNullFix`, Topology-Aware CPU Affinity & Zero-Click LAN Closed-Loop
 - **Dual-Build Auto-Detection (`Retail-1.12` `0x4A53BB67` & `Steam-1.12` `0x50185C01`)**:
   - Added `GameBuildAddrs` lookup table and PE `TimeDateStamp` + byte-prologue auto-selector (`SelectGameBuild`), unlocking **100% of all 18 v4.2 fixes & optimizations** (`SetNext`, `StateMachine UAF`, `PresentWrap`, `PathfindOpt`, `HashLookupOpt`, `SapPairOpt`, `AllocBinOpt`, `PathfindOverlapOpt` + 12 mutators + `dupSkip`, `ActivePairOpt`, `ObjFilterOpt`, `DesyncLog` + CRC ring buffer, `LanNicFix`/`LanExtRule`, `CrashDiag`) on **Steam `RA3_1.12.game`** with zero regression on Retail/Origin builds.
   - Retail and Steam peers can now run the exact same `d3d9.dll` in LAN multiplayer with identical lockstep semantics.
 - **Feature 19 (`AudioNullFix=1`, pure `.text` AOB scan)**:
   - Guards the `rw::audio` async stream worker-thread dispatch (`[esi+0x1AC] == NULL`) that caused random skirmish/MP crashes reading `[eax+0x0C]` (`0x0096D821` on Steam / `0x009CF281` on Retail).
   - Locates the dispatch site uniquely via 33-byte AOB signature on both Retail and Steam, safely cleans up the 7 pre-pushed stack arguments (`add esp, 0x1C`), logs the prevented crash, and jumps cleanly to function epilog.
+- **Universal Topology-Aware CPU Affinity (`BindCCD0=1` + `AffinityMask=0`, `68bb938`)**:
+  - Replaced legacy hardcoded `0xFFFF` (`cpus >= 24`) with `ApplyCpuAffinity()` using `GetLogicalProcessorInformationEx` + `GetProcessGroupAffinity` (strict fail-closed on >32 logical CPUs or multi-group CPUs):
+    - Optional manual `AffinityMask` (hex `0xFFFF`/`0x0FFF` or decimal) overrides auto mode, intersected with current process affinity; invalid/truncated values skip pinning.
+    - Hybrid Intel (12th–14th Gen / Core Ultra): automatically pins to P-cores (`EfficiencyClass`).
+    - Multi-CCD / 3D V-Cache AMD (7900X / 7945HX / 7950X / 7950X3D / 9950X3D): automatically pins to largest L3 cache domain (e.g. 96 MiB 3D V-Cache CCD), tie-breaking deterministically to CCD0.
+    - Single-L3 CPUs (e.g. Ryzen 5 5600 / 7800X3D / 9800X3D): skips pinning cleanly.
+  - Live-verified on `@luse` (Ryzen 9 7945HX -> `Multi-L3-CCD0`, `0x0000FFFF`) and `TS-ASTATION` (Ryzen 5 5600 -> `single-L3`, skipped); passed Round-3 Kimi k3.2 flash high + GPT low joint review (`0 P0 / 0 P1 / 0 P2`).
+- **Zero-Click CLI Dual-Machine LAN Closed-Loop (`@luse` <-> `TS-ASTATION`)**:
+  - Verified full zero-click room creation, join, live `EXTRULE` sync (`sw=1, pve=0, ore=1, cheat=2.0, aiCheat=1.5`), native `AsciiString::format` map selection (`[corore]battlebasebeta`), and `RequestGameStart` across **6h 46m / 368,000+ lockstep frames (`desync = 0`, no `RA3Fix_desync_crc.log`)**.
 - **Build Toolchain**: Updated `build.ps1` / added `build_vs.bat` to auto-detect VS 2022 Community or VS 2019 BuildTools x86 toolchains.
 
 ## v4.2 (2026-12-26) — Phase 4: SSE2 `ObjectFilter` Acceleration (`ObjFilterOpt`) + Phase 3B Hardening
