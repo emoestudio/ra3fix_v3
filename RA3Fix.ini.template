@@ -64,3 +64,5 @@ ExtAICheatMultiplier=-1.0
 ObjFilterOpt=1
 ; 1 = AudioNullFix (AOB-scanned rw::audio async stream NULL-pointer guard; fixes 0x0096D821/0x009CF281 worker-thread crash)
 AudioNullFix=1
+; 1 = TeamUafFix (dangling freed Team* guard in Object::getTeam / Team::has1F8 / has1FC; fixes 0x0087AC68 / 0x0083CBB8 0xDDDDDDED crash)
+TeamUafFix=1
