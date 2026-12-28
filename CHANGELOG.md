@@ -2,7 +2,9 @@
 
 Target: Command & Conquer: Red Alert 3 v1.12 (`RA3_1.12.game` — Retail/Origin & Steam dual-build auto-detection) + Corona Mod 3.259 (`EnhancerCorona.dll`).
 
-## v4.4 (2026-12-27) — Phase 4C Tier 1 & Tier 2 Pathfind Opts + `TeamUafFix` & `ObjLookupNullFix`
+## v4.4 (2026-12-27 / 2026-12-28) — Phase 4C Tier 1 & Tier 2 Pathfind Opts + `TeamUafFix` & `ObjLookupNullFix` + Startup Deadlock Fix
+- **Startup Deadlock Fix (`SuspendOtherThreadsAndPatch`)**:
+  - Replaced `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)` (whose second convergence snapshot ran while all other threads were suspended, deadlocking on `ProcessHeap`/`LdrpLoaderLock` when cold-boot NVIDIA Vulkan/DXVK init threads held user-mode locks) with direct `ntdll!NtQuerySystemInformation(SystemProcessInformation)` into a pre-allocated `VirtualAlloc` buffer (`QueryProcessThreadIdsNoAlloc`), touching zero user-mode locks or allocations while threads are suspended.
 - **Feature 20 (`AStarOpt=1`, Retail-only, 100% Bit-Exact)** & **Per-Chunk `PfOverlapOpt=1`**:
   - A* Open Clear $O(K\log K) \to O(K)$ (`0x006969D0`), A* Closed Clear coalesced reset (`0x0068AA20`), `Path_Manager` 512-ring queue SSE2 dedup (`0x0068D340`).
   - Upgraded `PfOverlapOpt=1` to 64×64 per-chunk (16×16 cell) versioning (`g_pfChunkGen[4096]`) covering all 5 cell mutators on Retail (with transparent global-gen fallback on Steam / `PfOverlapOpt=2`), lifting `scenario_g_heavy` cache hit rate to **98.9%–99.0%**.

@@ -29,6 +29,7 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <windows.h>
+#include <winternl.h>
 #include <tlhelp32.h>
 #include <dbghelp.h>
 #include <intrin.h>
@@ -474,128 +475,180 @@ static void FormatAddrWithModule(DWORD addr, char* out, int outSize)
 static volatile LONG g_resumeFailCount = 0;
 static volatile LONG g_resumeFirstErr  = 0;
 
-static void ResumeAndCloseThreads(HANDLE* suspended, int nSusp)
+static bool ResumeAndCloseThreads(HANDLE* suspended, int nSusp)
 {
+    bool allResumed = true;
     for (int i = 0; i < nSusp; i++) {
-        if (ResumeThread(suspended[i]) == (DWORD)-1) {
+        bool ok = (ResumeThread(suspended[i]) != (DWORD)-1);
+        if (!ok) {
+            // Bounded retry once for transient failure before classifying as live resume failure.
+            ok = (ResumeThread(suspended[i]) != (DWORD)-1);
+        }
+        if (!ok) {
             DWORD err = GetLastError();
-            if (InterlockedIncrement(&g_resumeFailCount) == 1) {
-                InterlockedExchange(&g_resumeFirstErr, (LONG)err);
+            bool exited = (WaitForSingleObject(suspended[i], 0) == WAIT_OBJECT_0);
+            if (!exited) {
+                allResumed = false;
+                if (InterlockedIncrement(&g_resumeFailCount) == 1) {
+                    InterlockedExchange(&g_resumeFirstErr, (LONG)err);
+                }
             }
         }
     }
     for (int i = 0; i < nSusp; i++) {
         CloseHandle(suspended[i]);
     }
+    return allResumed;
+}
+
+typedef NTSTATUS (NTAPI *PFN_NtQuerySystemInformation)(
+    SYSTEM_INFORMATION_CLASS SystemInformationClass,
+    PVOID SystemInformation,
+    ULONG SystemInformationLength,
+    PULONG ReturnLength);
+
+static_assert(sizeof(SYSTEM_PROCESS_INFORMATION) == 0xB8, "x86 SYSTEM_PROCESS_INFORMATION size mismatch");
+static_assert(sizeof(SYSTEM_THREAD_INFORMATION) == 0x40, "x86 SYSTEM_THREAD_INFORMATION size mismatch");
+
+// Uses NtQuerySystemInformation(SystemProcessInformation) into a caller-owned pre-allocated
+// VirtualAlloc buffer so no caller-side allocations or CreateToolhelp32Snapshot heap/loader
+// locks are taken while other threads in the process are suspended.
+static bool QueryProcessThreadIdsNoAlloc(
+    PFN_NtQuerySystemInformation fnNtQsi,
+    BYTE* buf, ULONG bufSize,
+    DWORD pid, DWORD selfTid,
+    DWORD* outTids, int maxTids, int* outCount,
+    bool* outNeedMoreBuf)
+{
+    *outCount = 0;
+    *outNeedMoreBuf = false;
+    ULONG retLen = 0;
+    NTSTATUS st = fnNtQsi(SystemProcessInformation, buf, bufSize, &retLen);
+    if (st == (NTSTATUS)0xC0000004L) { // STATUS_INFO_LENGTH_MISMATCH
+        *outNeedMoreBuf = true;
+        return false;
+    }
+    if (st < 0) return false;
+    if (retLen == 0 || retLen > bufSize) return false;
+
+    ULONG validLen = retLen;
+    ULONG offset = 0;
+    while (offset <= validLen && (validLen - offset) >= sizeof(SYSTEM_PROCESS_INFORMATION)) {
+        const SYSTEM_PROCESS_INFORMATION* spi = (const SYSTEM_PROCESS_INFORMATION*)(buf + offset);
+        ULONG nextOff = spi->NextEntryOffset;
+        ULONG recLen = validLen - offset;
+        if (nextOff != 0) {
+            if (nextOff < sizeof(SYSTEM_PROCESS_INFORMATION) ||
+                (nextOff & 7u) != 0 ||
+                nextOff > validLen - offset) {
+                return false;
+            }
+            recLen = nextOff;
+        }
+        if ((DWORD)(uintptr_t)spi->UniqueProcessId == pid) {
+            ULONG nThreads = spi->NumberOfThreads;
+            ULONG availAfterHdr = recLen - (ULONG)sizeof(SYSTEM_PROCESS_INFORMATION);
+            if (nThreads > availAfterHdr / (ULONG)sizeof(SYSTEM_THREAD_INFORMATION)) {
+                return false;
+            }
+            const SYSTEM_THREAD_INFORMATION* threads = (const SYSTEM_THREAD_INFORMATION*)(spi + 1);
+            int count = 0;
+            for (ULONG i = 0; i < nThreads; i++) {
+                DWORD tid = (DWORD)(uintptr_t)threads[i].ClientId.UniqueThread;
+                if (tid == 0 || tid == selfTid) continue;
+                if (count >= maxTids) return false;
+                outTids[count++] = tid;
+            }
+            *outCount = count;
+            return true;
+        }
+        if (nextOff == 0) break;
+        offset += nextOff;
+    }
+    return false;
 }
 
 static bool SuspendOtherThreadsAndPatch(BYTE* t, const BYTE jmp5[5], int patchLen)
 {
     if (!t || patchLen < 5) return false;
+    // Global circuit breaker: if any prior patch left a live thread unresumed, refuse further
+    // suspend/patch rounds to avoid deadlocking on locks held by that thread.
+    if (InterlockedCompareExchange(&g_resumeFailCount, 0, 0) != 0) return false;
+
+    HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
+    PFN_NtQuerySystemInformation fnNtQsi = hNtdll
+        ? (PFN_NtQuerySystemInformation)GetProcAddress(hNtdll, "NtQuerySystemInformation")
+        : NULL;
+    if (!fnNtQsi) return false;
+
     DWORD addr = (DWORD)t;
     DWORD pid = GetCurrentProcessId();
     DWORD selfTid = GetCurrentThreadId();
 
+    // Allocate snapshot buffer BEFORE suspending any threads (never allocate while suspended).
+    ULONG bufSize = 2u * 1024u * 1024u;
+    BYTE* buf = (BYTE*)VirtualAlloc(NULL, bufSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buf) return false;
+
+    bool patched = false;
     for (int attempt = 0; attempt < 8; attempt++) {
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (snap == INVALID_HANDLE_VALUE) return false;
+        DWORD firstTids[256];
+        int nFirst = 0;
+        bool needMore = false;
+        bool ok1 = false;
+        for (int grow = 0; grow < 5; grow++) {
+            ok1 = QueryProcessThreadIdsNoAlloc(fnNtQsi, buf, bufSize, pid, selfTid,
+                                               firstTids, 256, &nFirst, &needMore);
+            if (ok1 || !needMore || bufSize >= 32u * 1024u * 1024u) break;
+            VirtualFree(buf, 0, MEM_RELEASE);
+            bufSize *= 2u;
+            buf = (BYTE*)VirtualAlloc(NULL, bufSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (!buf) return false;
+        }
+        if (!ok1) {
+            Sleep(1);
+            continue;
+        }
 
         HANDLE suspended[256];
         DWORD suspendedTids[256];
         int nSusp = 0;
         bool enumOk = true;
 
-        THREADENTRY32 te;
-        te.dwSize = sizeof(te);
-        if (Thread32First(snap, &te)) {
-            for (;;) {
-                if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(DWORD) &&
-                    te.th32OwnerProcessID == pid && te.th32ThreadID != selfTid) {
-                    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
-                    if (!h) {
-                        if (GetLastError() == ERROR_INVALID_PARAMETER) {
-                            te.dwSize = sizeof(te);
-                            if (!Thread32Next(snap, &te)) {
-                                if (GetLastError() != ERROR_NO_MORE_FILES) enumOk = false;
-                                break;
-                            }
-                            continue;
-                        }
-                        enumOk = false;
-                        break;
-                    }
-                    if (nSusp >= 256) {
-                        CloseHandle(h);
-                        enumOk = false;
-                        break;
-                    }
-                    if (SuspendThread(h) == (DWORD)-1) {
-                        CloseHandle(h);
-                        enumOk = false;
-                        break;
-                    }
-                    suspended[nSusp] = h;
-                    suspendedTids[nSusp] = te.th32ThreadID;
-                    nSusp++;
+        for (int i = 0; i < nFirst; i++) {
+            DWORD tid = firstTids[i];
+            HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+                                  THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                                  FALSE, tid);
+            if (!h) {
+                if (GetLastError() == ERROR_INVALID_PARAMETER) {
+                    continue; // Thread exited between snapshot and OpenThread
                 }
-                te.dwSize = sizeof(te);
-                if (!Thread32Next(snap, &te)) {
-                    if (GetLastError() != ERROR_NO_MORE_FILES) enumOk = false;
-                    break;
-                }
+                enumOk = false;
+                break;
             }
-        } else {
-            enumOk = false;
+            // Verify TID still belongs to our process (guards against cross-process TID reuse).
+            if (GetProcessIdOfThread(h) != pid) {
+                CloseHandle(h);
+                continue;
+            }
+            if (SuspendThread(h) == (DWORD)-1) {
+                CloseHandle(h);
+                enumOk = false;
+                break;
+            }
+            suspended[nSusp] = h;
+            suspendedTids[nSusp] = tid;
+            nSusp++;
         }
-        CloseHandle(snap);
 
         if (!enumOk) {
             ResumeAndCloseThreads(suspended, nSusp);
-            return false;
+            break;
         }
 
-        // Second snapshot convergence check: ensure no new thread of this process was spawned mid-enumeration
-        bool converged = true;
-        HANDLE snap2 = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (snap2 == INVALID_HANDLE_VALUE) {
-            converged = false;
-        } else {
-            THREADENTRY32 te2;
-            te2.dwSize = sizeof(te2);
-            if (Thread32First(snap2, &te2)) {
-                for (;;) {
-                    if (te2.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(DWORD) &&
-                        te2.th32OwnerProcessID == pid && te2.th32ThreadID != selfTid) {
-                        bool known = false;
-                        for (int i = 0; i < nSusp; i++) {
-                            if (suspendedTids[i] == te2.th32ThreadID) {
-                                known = true;
-                                break;
-                            }
-                        }
-                        if (!known) {
-                            converged = false;
-                            break;
-                        }
-                    }
-                    te2.dwSize = sizeof(te2);
-                    if (!Thread32Next(snap2, &te2)) {
-                        if (GetLastError() != ERROR_NO_MORE_FILES) converged = false;
-                        break;
-                    }
-                }
-            } else {
-                converged = false;
-            }
-            CloseHandle(snap2);
-        }
-
-        if (!converged) {
-            ResumeAndCloseThreads(suspended, nSusp);
-            Sleep(1);
-            continue;
-        }
-
+        // Synchronously confirm every suspended thread has actually stopped (SuspendThread is async;
+        // GetThreadContext acts as the stop barrier) AND verify no EIP lies in the patch range.
         bool clear = true;
         for (int i = 0; i < nSusp; i++) {
             CONTEXT ctx;
@@ -611,18 +664,62 @@ static bool SuspendOtherThreadsAndPatch(BYTE* t, const BYTE jmp5[5], int patchLe
             }
         }
 
-        if (clear) {
-            memcpy(t, jmp5, 5);
-            for (int i = 5; i < patchLen; i++) t[i] = 0x90;
-            FlushInstructionCache(GetCurrentProcess(), t, (SIZE_T)patchLen);
-            ResumeAndCloseThreads(suspended, nSusp);
-            return true;
+        if (!clear) {
+            bool resumed = ResumeAndCloseThreads(suspended, nSusp);
+            if (!resumed) break; // Never stack another suspend round if a live thread failed to resume
+            Sleep(1);
+            continue;
         }
 
+        // Second snapshot convergence check AFTER all suspended threads are confirmed stopped,
+        // using the ALREADY-ALLOCATED buffer (zero caller-side locks/allocs).
+        DWORD secondTids[256];
+        int nSecond = 0;
+        bool needMore2 = false;
+        bool converged = QueryProcessThreadIdsNoAlloc(fnNtQsi, buf, bufSize, pid, selfTid,
+                                                      secondTids, 256, &nSecond, &needMore2);
+        if (converged) {
+            for (int i = 0; i < nSecond; i++) {
+                bool known = false;
+                for (int j = 0; j < nSusp; j++) {
+                    if (suspendedTids[j] == secondTids[i]) {
+                        known = true;
+                        break;
+                    }
+                }
+                if (!known) {
+                    converged = false;
+                    break;
+                }
+            }
+        }
+
+        if (!converged) {
+            bool resumed = ResumeAndCloseThreads(suspended, nSusp);
+            if (!resumed) break;
+            if (needMore2 && bufSize < 32u * 1024u * 1024u) {
+                VirtualFree(buf, 0, MEM_RELEASE);
+                bufSize *= 2u;
+                buf = (BYTE*)VirtualAlloc(NULL, bufSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (!buf) return false;
+            }
+            Sleep(1);
+            continue;
+        }
+
+        memcpy(t, jmp5, 5);
+        for (int i = 5; i < patchLen; i++) t[i] = 0x90;
+        FlushInstructionCache(GetCurrentProcess(), t, (SIZE_T)patchLen);
+        // Preserve patched=true even if ResumeAndCloseThreads records a live resume failure
+        // (so callers never free a live trampoline); g_resumeFailCount trips the global circuit
+        // breaker for subsequent patches, and we avoid calling Log() here while a thread may be stuck.
         ResumeAndCloseThreads(suspended, nSusp);
-        Sleep(1);
+        patched = true;
+        break;
     }
-    return false;
+
+    VirtualFree(buf, 0, MEM_RELEASE);
+    return patched;
 }
 
 static bool AtomicWriteJmp(void* target, void* dest, int patchLen)
@@ -7743,7 +7840,7 @@ static DWORD WINAPI InstallerThread(LPVOID)
     Sleep(300);
 
     if (!IsTargetGameExe()) {
-        Log("RA3Fix v4.3: non-target host process, skipping game patches.");
+        Log("RA3Fix v4.4: non-target host process, skipping game patches.");
         return 0;
     }
 
@@ -7951,7 +8048,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         g_realCreate9Ex = (PFN_Direct3DCreate9Ex)GetProcAddress(g_realD3D9, "Direct3DCreate9Ex");
         if (!g_realCreate9) return FALSE;
 
-        Log("RA3Fix v4.3 loaded, backend=%s (%p)", loadedDxvk ? "DXVK" : "System32", g_realD3D9);
+        Log("RA3Fix v4.4 loaded, backend=%s (%p)", loadedDxvk ? "DXVK" : "System32", g_realD3D9);
 
         HANDLE th = CreateThread(NULL, 0, InstallerThread, NULL, 0, NULL);
         if (th) CloseHandle(th);
