@@ -91,6 +91,60 @@ static int g_cfgHangWatchdogSec = 20;
 // ---------------------------------------------------------------------------
 // Multi-build address table: Retail/Origin (0x4A53BB67) & Steam (0x50185C01)
 // ---------------------------------------------------------------------------
+struct PfStrategyAddrs {
+    DWORD strAssignCstrVA;
+    DWORD strAssignLenVA;
+    DWORD stratRun1VA;
+    DWORD stratRun2VA;
+    DWORD ctorHierVA;
+    DWORD strHierVA;
+    DWORD ctorCase0VA;
+    DWORD strCase0VA;
+    DWORD ctorCase1VA;
+    DWORD strCase1VA;
+    DWORD ctorCase3VA;
+    DWORD strCase3VA;
+    DWORD ctorCase4VA;
+    DWORD strCase4VA;
+    DWORD ctorCase5VA;
+    DWORD strCase5VA;
+    DWORD ctorCase7VA;
+    DWORD strCase7VA;
+    DWORD ctorCase8VA;
+    DWORD strCase8VA;
+    DWORD ctorCase10VA;
+    DWORD strCase10VA;
+    DWORD strDefaultVA;
+};
+
+static const PfStrategyAddrs kRetailPfStrat = {
+    0x004181E0u, 0x004CBFB0u, 0x0069B5E0u, 0x0069B6B0u,
+    0x0069B880u, 0x00C18D6Cu,
+    0x0069B9A0u, 0x00BD60E0u,
+    0x0069B740u, 0x00C18D64u,
+    0x0069BA50u, 0x00C18D5Cu,
+    0x0069B940u, 0x00C18D50u,
+    0x0069BA10u, 0x00C18D48u,
+    0x0069B970u, 0x00C18D38u,
+    0x0069B820u, 0x00C18D28u,
+    0x0069B850u, 0x00C18D10u,
+    0x00C18CFCu
+};
+
+static const PfStrategyAddrs kSteamPfStrat = {
+    0x00418270u, 0x004CC330u, 0x006D9FC0u, 0x006DA090u,
+    0x006DA260u, 0x00C2008Cu,
+    0x006DA330u, 0x00BD60D8u,
+    0x006DA120u, 0x00C20084u,
+    0x006DA3E0u, 0x00C2007Cu,
+    0x006DA2D0u, 0x00C20070u,
+    0x006DA3A0u, 0x00C20068u,
+    0x006DA300u, 0x00C20058u,
+    0x006DA200u, 0x00C20048u,
+    0x006DA230u, 0x00C20030u,
+    0x00C2001Cu
+};
+
 struct GameBuildAddrs {
     const char* name;
     DWORD timeDateStamp;
@@ -153,6 +207,9 @@ struct GameBuildAddrs {
     DWORD pfQueueContainsRva;
     DWORD pfJobWorkerRva;
     DWORD pfBackoffCallRva;
+    DWORD pfAddObjCallRva;
+    DWORD pfCellPoolVA;
+    const PfStrategyAddrs* pfStrat;
 };
 
 static const GameBuildAddrs kRetailAddrs = {
@@ -169,7 +226,8 @@ static const GameBuildAddrs kRetailAddrs = {
     0x598010u, 0x5980E0u, 0x5982B0u, 0x5985E0u, 0x597D60u, 0x598330u,
     0x0DC740u, 0x0D9280u, 0x0E39C0u,
     0x2969D0u, 0x28AA20u, 0x28D340u,
-    0x2A2350u, 0x29D8CEu
+    0x2A2350u, 0x29D8CEu,
+    0x2A7895u, 0x00CE3EB4u, &kRetailPfStrat
 };
 
 static const GameBuildAddrs kSteamAddrs = {
@@ -185,8 +243,9 @@ static const GameBuildAddrs kSteamAddrs = {
     0x2D19D0u, 0x2CD689u,
     0x7292A0u, 0x729370u, 0x729540u, 0x729870u, 0x728FF0u, 0x7295C0u,
     0x11E0F0u, 0x11B060u, 0x1253F0u,
-    0u, 0u, 0u,
-    0u, 0u
+    0x2D53B0u, 0x2C9450u, 0x2CBD90u,
+    0x2E0CE0u, 0x2DC25Eu,
+    0x2E6225u, 0x00CE9044u, &kSteamPfStrat
 };
 
 static const GameBuildAddrs* g_addr = NULL;
@@ -3446,14 +3505,19 @@ static void InstallPathfindOverlapOpt(BYTE* exe)
         !RangeReadable((DWORD)(exe + chkRva),     16) || memcmp(exe + chkRva,     expChk,     5) != 0) {
         Log("Feature14A SKIP: PathfindOverlapOpt bytes mismatch");
     } else {
-        // Enable 64x64 per-chunk (16x16 cell) versioning ONLY on Retail when PfOverlapOpt=1
-        // and AddObjToCell callsite bytes match (PfOverlapOpt=2 or Steam uses transparent naked global-gen hooks)
-        static const BYTE expAddObjCall[10] = { 0xB9, 0xB4, 0x3E, 0xCE, 0x00, 0xE8, 0xC1, 0xBA, 0xFE, 0xFF };
-        if (g_addr == &kRetailAddrs &&
+        // Enable 64x64 per-chunk (16x16 cell) versioning on Retail & Steam when PfOverlapOpt=1
+        // and AddObjToCell callsite bytes match (PfOverlapOpt=2 uses transparent naked global-gen hooks)
+        BYTE expAddObjCall[10] = { 0xB9, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0 };
+        const DWORD addCallRva = g_addr->pfAddObjCallRva;
+        if (addCallRva && g_addr->pfCellPoolVA && g_cfgPfOverlapOpt == 1) {
+            *(DWORD*)(expAddObjCall + 1) = g_addr->pfCellPoolVA;
+            *(DWORD*)(expAddObjCall + 6) = allocRva - (addCallRva + 10u);
+        }
+        if (addCallRva && g_addr->pfCellPoolVA &&
             g_cfgPfOverlapOpt == 1 &&
-            RangeReadable((DWORD)(exe + 0x2A7895), 16) &&
-            memcmp(exe + 0x2A7895, expAddObjCall, 10) == 0) {
-            g_pfAddObjRetAddr = (DWORD)(exe + 0x2A789F);
+            RangeReadable((DWORD)(exe + addCallRva), 16) &&
+            memcmp(exe + addCallRva, expAddObjCall, 10) == 0) {
+            g_pfAddObjRetAddr = (DWORD)(exe + addCallRva + 10u);
             g_pfChunkEnabled  = true;
         } else {
             g_pfAddObjRetAddr = 0;
@@ -3710,17 +3774,19 @@ static void RunPfStrategy(
         InterlockedIncrement(&g_pfStratPoolFallback);
     }
 
+    const PfStrategyAddrs* st = g_addr->pfStrat;
+
     if (debugRec) {
         if (dbgLen == 0) {
-            ((StrAssignCstrFn)0x004181E0u)(debugRec + 0x74, (const char*)dbgStrVA);
+            ((StrAssignCstrFn)st->strAssignCstrVA)(debugRec + 0x74, (const char*)dbgStrVA);
         } else {
-            ((StrAssignLenFn)0x004CBFB0u)(debugRec + 0x74, (const char*)dbgStrVA, dbgLen);
+            ((StrAssignLenFn)st->strAssignLenVA)(debugRec + 0x74, (const char*)dbgStrVA, dbgLen);
         }
     }
 
     if (S) {
-        ((StratMethodFn)0x0069B5E0u)(S);
-        ((StratMethodFn)0x0069B6B0u)(S);
+        ((StratMethodFn)st->stratRun1VA)(S);
+        ((StratMethodFn)st->stratRun2VA)(S);
 
         if (slot) {
             // Reclaim Open Heap backing buffer if within 16 KiB cap
@@ -3751,30 +3817,31 @@ static void RunPfStrategy(
 
 static void __cdecl HookedPfJobWorker(BYTE* request, void* hierBounds, BYTE* stage2DebugRec, BYTE* stage1DebugRec)
 {
+    const PfStrategyAddrs* st = g_addr->pfStrat;
     BYTE* pfMgr = *(BYTE**)g_addr->thePathfindMgrVA;
     BYTE* pfMap = *(BYTE**)(pfMgr + 0x28);
 
     // Stage 1: hierarchical corridor search when request+0xA4 == 0
     if (*(DWORD*)(request + 0xA4) == 0) {
-        RunPfStrategy(0x0069B880u, 0xE0u, pfMap, request, hierBounds, stage1DebugRec, 0x00C18D6Cu, 0);
+        RunPfStrategy(st->ctorHierVA, 0xE0u, pfMap, request, hierBounds, stage1DebugRec, st->strHierVA, 0);
     }
 
     // Stage 2: exact strategy dispatch on request+0x08 (all 11 types + default)
     DWORD stype = *(DWORD*)(request + 0x08);
-    DWORD ctorVA = 0x0069B9A0u;
+    DWORD ctorVA = st->ctorCase0VA;
     DWORD objSize = 0xE0u;
-    DWORD dbgStrVA = 0x00C18CFCu;
+    DWORD dbgStrVA = st->strDefaultVA;
     DWORD dbgLen = 0x10u;
 
     switch (stype) {
-        case 0:  ctorVA = 0x0069B9A0u; objSize = 0xE0u; dbgStrVA = 0x00BD60E0u; dbgLen = 0; break;
-        case 1:  ctorVA = 0x0069B740u; objSize = 0xE4u; dbgStrVA = 0x00C18D64u; dbgLen = 0; break;
-        case 3:  ctorVA = 0x0069BA50u; objSize = 0xC8u; dbgStrVA = 0x00C18D5Cu; dbgLen = 0; break;
-        case 4:  ctorVA = 0x0069B940u; objSize = 0xC0u; dbgStrVA = 0x00C18D50u; dbgLen = 0; break;
-        case 5:  ctorVA = 0x0069BA10u; objSize = 0xC8u; dbgStrVA = 0x00C18D48u; dbgLen = 0; break;
-        case 7:  ctorVA = 0x0069B970u; objSize = 0xC8u; dbgStrVA = 0x00C18D38u; dbgLen = 0; break;
-        case 8:  ctorVA = 0x0069B820u; objSize = 0xC0u; dbgStrVA = 0x00C18D28u; dbgLen = 0; break;
-        case 10: ctorVA = 0x0069B850u; objSize = 0xC0u; dbgStrVA = 0x00C18D10u; dbgLen = 0; break;
+        case 0:  ctorVA = st->ctorCase0VA;  objSize = 0xE0u; dbgStrVA = st->strCase0VA;  dbgLen = 0; break;
+        case 1:  ctorVA = st->ctorCase1VA;  objSize = 0xE4u; dbgStrVA = st->strCase1VA;  dbgLen = 0; break;
+        case 3:  ctorVA = st->ctorCase3VA;  objSize = 0xC8u; dbgStrVA = st->strCase3VA;  dbgLen = 0; break;
+        case 4:  ctorVA = st->ctorCase4VA;  objSize = 0xC0u; dbgStrVA = st->strCase4VA;  dbgLen = 0; break;
+        case 5:  ctorVA = st->ctorCase5VA;  objSize = 0xC8u; dbgStrVA = st->strCase5VA;  dbgLen = 0; break;
+        case 7:  ctorVA = st->ctorCase7VA;  objSize = 0xC8u; dbgStrVA = st->strCase7VA;  dbgLen = 0; break;
+        case 8:  ctorVA = st->ctorCase8VA;  objSize = 0xC0u; dbgStrVA = st->strCase8VA;  dbgLen = 0; break;
+        case 10: ctorVA = st->ctorCase10VA; objSize = 0xC0u; dbgStrVA = st->strCase10VA; dbgLen = 0; break;
         default: break; // cases 2, 6, 9, >10
     }
 
@@ -3783,10 +3850,10 @@ static void __cdecl HookedPfJobWorker(BYTE* request, void* hierBounds, BYTE* sta
 
 static void InstallPfStrategyPoolOpt(BYTE* exe)
 {
-    if (!g_addr->pfJobWorkerRva) return;
-    if (g_addr != &kRetailAddrs || g_peStamp != kRetailAddrs.timeDateStamp) {
-        Log("Feature21 SKIP: requires exact Retail-1.12 TimeDateStamp 0x%08X (got 0x%08X)",
-            kRetailAddrs.timeDateStamp, g_peStamp);
+    if (!g_addr->pfJobWorkerRva || !g_addr->pfStrat) return;
+    if (g_peStamp != g_addr->timeDateStamp) {
+        Log("Feature21 SKIP: requires exact %s TimeDateStamp 0x%08X (got 0x%08X)",
+            g_addr->name, g_addr->timeDateStamp, g_peStamp);
         return;
     }
     BYTE* p = exe + g_addr->pfJobWorkerRva;
@@ -3872,25 +3939,31 @@ static BYTE __fastcall HookedPathBackoffCall(BYTE* ai, void* /*edx*/, DWORD arg1
 static void InstallPathBackoff(BYTE* exe)
 {
     if (!g_addr->pfBackoffCallRva) return;
-    if (g_addr != &kRetailAddrs || g_peStamp != kRetailAddrs.timeDateStamp) {
-        Log("Feature22 SKIP: requires exact Retail-1.12 TimeDateStamp 0x%08X (got 0x%08X)",
-            kRetailAddrs.timeDateStamp, g_peStamp);
+    if (g_peStamp != g_addr->timeDateStamp) {
+        Log("Feature22 SKIP: requires exact %s TimeDateStamp 0x%08X (got 0x%08X)",
+            g_addr->name, g_addr->timeDateStamp, g_peStamp);
         return;
     }
     BYTE* callSite = exe + g_addr->pfBackoffCallRva;
-    // Verify 11B context at 0x0069D8CC..0x0069D8D6:
+    // Verify 11B context (Retail 0x0069D8CC..0x0069D8D6 / Steam 0x006DC25C..0x006DC266):
     //   8B CE                mov ecx, esi
-    //   E8 8D B0 FF FF       call 0x00698960
+    //   E8 ?? ?? ?? ??       call RecalcPath_QueueA (Retail 0x00698960 / Steam 0x006D7340)
     //   84 C0                test al, al
-    //   75 07                jne 0x0069D8DE
-    static const BYTE expCtx[11] = {
-        0x8B, 0xCE, 0xE8, 0x8D, 0xB0, 0xFF, 0xFF, 0x84, 0xC0, 0x75, 0x07
-    };
-    if (!RangeReadable((DWORD)(callSite - 2), 16) || memcmp(callSite - 2, expCtx, sizeof(expCtx)) != 0) {
+    //   75 07                jne +7
+    static const BYTE expHead[3] = { 0x8B, 0xCE, 0xE8 };
+    static const BYTE expTail[4] = { 0x84, 0xC0, 0x75, 0x07 };
+    if (!RangeReadable((DWORD)(callSite - 2), 16) ||
+        memcmp(callSite - 2, expHead, sizeof(expHead)) != 0 ||
+        memcmp(callSite + 5, expTail, sizeof(expTail)) != 0) {
         Log("Feature22 SKIP: PathBackoff callsite bytes mismatch at %p", callSite);
         return;
     }
-    g_pfBackoffOrigVA = (DWORD)(callSite + 5) + *(DWORD*)(callSite + 1);
+    DWORD origVA = (DWORD)(callSite + 5) + *(DWORD*)(callSite + 1);
+    if (!RangeReadable(origVA, 16)) {
+        Log("Feature22 SKIP: PathBackoff target %p not readable", (void*)origVA);
+        return;
+    }
+    g_pfBackoffOrigVA = origVA;
     if (InstallRawCall(callSite, (void*)&HookedPathBackoffCall)) {
         Log("Feature22 installed: PathBackoff (period=%d qMin=%d, MP-bypassed) @ %p (orig=%p)",
             g_cfgPathBackoffPeriod, g_cfgPathBackoffQueueMin, callSite, (void*)g_pfBackoffOrigVA);
