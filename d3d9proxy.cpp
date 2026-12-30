@@ -67,6 +67,8 @@ static int g_cfgAllocBinOpt = 1;
 static int g_cfgPfOverlapOpt = 1;
 static int g_cfgAStarOpt = 1;
 static int g_cfgPfStrategyPoolOpt = 1;
+static int g_cfgPfQueueExpand = 1;
+static int g_cfgPfQueueQ2PerFrame = 6;
 static int g_cfgPathBackoff = 0;
 static int g_cfgPathBackoffPeriod = 8;
 static int g_cfgPathBackoffQueueMin = 96;
@@ -153,6 +155,12 @@ struct GameBuildAddrs {
     DWORD pfQueueContainsRva;
     DWORD pfJobWorkerRva;
     DWORD pfBackoffCallRva;
+    DWORD hashLookup24Rva;
+    DWORD pfMgrDtorRva;
+    DWORD pfMgrEnqQ1Rva;
+    DWORD pfMgrEnqQ2Rva;
+    DWORD pfMgrQueueXferRva;
+    DWORD pfMgrProcQueuesRva;
 };
 
 static const GameBuildAddrs kRetailAddrs = {
@@ -169,7 +177,9 @@ static const GameBuildAddrs kRetailAddrs = {
     0x598010u, 0x5980E0u, 0x5982B0u, 0x5985E0u, 0x597D60u, 0x598330u,
     0x0DC740u, 0x0D9280u, 0x0E39C0u,
     0x2969D0u, 0x28AA20u, 0x28D340u,
-    0x2A2350u, 0x29D8CEu
+    0x2A2350u, 0x29D8CEu,
+    0x469D00u,
+    0x2927D0u, 0x292830u, 0x2928A0u, 0x28D380u, 0x2B45F0u
 };
 
 static const GameBuildAddrs kSteamAddrs = {
@@ -186,7 +196,9 @@ static const GameBuildAddrs kSteamAddrs = {
     0x7292A0u, 0x729370u, 0x729540u, 0x729870u, 0x728FF0u, 0x7295C0u,
     0x11E0F0u, 0x11B060u, 0x1253F0u,
     0u, 0u, 0u,
-    0u, 0u
+    0u, 0u,
+    0u,
+    0u, 0u, 0u, 0u, 0u
 };
 
 static const GameBuildAddrs* g_addr = NULL;
@@ -264,6 +276,10 @@ static void LoadConfig()
     g_cfgPfOverlapOpt       = GetPrivateProfileIntA("RA3Fix", "PfOverlapOpt", 1, ini);
     g_cfgAStarOpt           = GetPrivateProfileIntA("RA3Fix", "AStarOpt", 1, ini);
     g_cfgPfStrategyPoolOpt  = GetPrivateProfileIntA("RA3Fix", "PfStrategyPoolOpt", 1, ini);
+    g_cfgPfQueueExpand      = GetPrivateProfileIntA("RA3Fix", "PfQueueExpand", 1, ini);
+    g_cfgPfQueueQ2PerFrame  = GetPrivateProfileIntA("RA3Fix", "PfQueueQ2PerFrame", 6, ini);
+    if (g_cfgPfQueueQ2PerFrame < 1) g_cfgPfQueueQ2PerFrame = 1;
+    if (g_cfgPfQueueQ2PerFrame > 32) g_cfgPfQueueQ2PerFrame = 32;
     g_cfgPathBackoff        = GetPrivateProfileIntA("RA3Fix", "PathBackoff", 0, ini);
     g_cfgPathBackoffPeriod  = GetPrivateProfileIntA("RA3Fix", "PathBackoffPeriod", 8, ini);
     g_cfgPathBackoffQueueMin = GetPrivateProfileIntA("RA3Fix", "PathBackoffQueueMin", 96, ini);
@@ -1423,6 +1439,8 @@ static int CmpDouble(const void* a, const void* b)
     return (da > db) - (da < db);
 }
 
+static void LogPfQueueExpandStats();
+
 static void FlushPerfWindow(LARGE_INTEGER now)
 {
     if (g_ftCount < 2) {
@@ -1551,6 +1569,7 @@ static void FlushPerfWindow(LARGE_INTEGER now)
                     bp, bs, bm, mo, g_cfgPathBackoffPeriod, g_cfgPathBackoffQueueMin);
             }
         }
+        LogPfQueueExpandStats();
     }
     g_ftCount = 0;
     g_ftExcludedLong = 0;
@@ -1586,7 +1605,8 @@ static BYTE __fastcall HookedPresentWrap(void* self, void* /*edx*/, int arg)
     g_mainThreadId = GetCurrentThreadId();
     g_lastPresentTick = GetTickCount();
     InterlockedIncrement(&g_presentSeq);
-    if (g_cfgPfOverlapOpt) {
+    // Keep per-frame belt-and-suspenders bump on Steam (Retail mutator coverage is fully audited)
+    if (g_cfgPfOverlapOpt && (!g_addr || g_addr->isSteam)) {
         InterlockedExchangeAdd((volatile LONG*)&g_pfCellGen, 2);
     }
 
@@ -2509,6 +2529,33 @@ static HashIter32* __fastcall FastHashFind(void* self, void* /*edx*/, HashIter32
     return outIter;
 }
 
+static HashIter32* __fastcall FastHashFindNext24(void* self, void* /*edx*/, HashIter32* outIter, const DWORD* keyPtr)
+{
+    DWORD key = *keyPtr;
+    DWORD bucketCount = *(DWORD*)((BYTE*)self + 8);
+    void** buckets = *(void***)((BYTE*)self + 4);
+    if (bucketCount == 0) {
+        outIter->node = buckets ? *buckets : NULL;
+        outIter->bucket = buckets;
+        return outIter;
+    }
+    DWORD idx = FastModU32(key, bucketCount);
+    void** bptr = buckets + idx;
+    BYTE* node = (BYTE*)(*bptr);
+    while (node) {
+        if (*(DWORD*)node == key) {
+            outIter->node = node;
+            outIter->bucket = bptr;
+            return outIter;
+        }
+        node = *(BYTE**)(node + 0x24);
+    }
+    void** endBucket = buckets + bucketCount;
+    outIter->node = *endBucket;
+    outIter->bucket = endBucket;
+    return outIter;
+}
+
 static void InstallHashLookupOpt(BYTE* exe)
 {
     const DWORD hashRva = g_addr->hashLookupRva;
@@ -2519,12 +2566,30 @@ static void InstallHashLookupOpt(BYTE* exe)
     if (!RangeReadable((DWORD)(exe + hashRva), 16) ||
         memcmp(exe + hashRva, expHash, sizeof(expHash)) != 0) {
         Log("Feature11 SKIP: HashLookupOpt bytes mismatch at %p", exe + hashRva);
-        return;
-    }
-    if (InstallRawJmp(exe + hashRva, (void*)&FastHashFind, 7)) {
+    } else if (InstallRawJmp(exe + hashRva, (void*)&FastHashFind, 7)) {
         Log("Feature11 installed: HashLookupOpt (bit-exact fastmod) @ %p", exe + hashRva);
     } else {
         Log("Feature11 install FAILED @ %p", exe + hashRva);
+    }
+
+    // Feature 11B: eastl::hash_map::find (next @ +0x24, Retail 0x00869D00, bit-exact fastmod)
+    const DWORD hash24Rva = g_addr->hashLookup24Rva;
+    if (hash24Rva && g_addr == &kRetailAddrs && g_peStamp == kRetailAddrs.timeDateStamp) {
+        BYTE* p24 = exe + hash24Rva;
+        static const BYTE expDivEdi[2] = { 0xF7, 0xF7 };
+        static const BYTE expNext24[3] = { 0x8B, 0x40, 0x24 };
+        static const BYTE expRet8[3]   = { 0xC2, 0x08, 0x00 };
+        if (!RangeReadable((DWORD)p24, 0x54) ||
+            memcmp(p24, expHash, sizeof(expHash)) != 0 ||
+            memcmp(p24 + 0x12, expDivEdi, sizeof(expDivEdi)) != 0 ||
+            memcmp(p24 + 0x25, expNext24, sizeof(expNext24)) != 0 ||
+            memcmp(p24 + 0x50, expRet8, sizeof(expRet8)) != 0) {
+            Log("Feature11B SKIP: HashLookupOpt24 bytes mismatch at %p", p24);
+        } else if (InstallRawJmp(p24, (void*)&FastHashFindNext24, 7)) {
+            Log("Feature11B installed: HashLookupOpt24 (bit-exact fastmod, next+0x24) @ %p", p24);
+        } else {
+            Log("Feature11B install FAILED @ %p", p24);
+        }
     }
 }
 
@@ -2947,7 +3012,7 @@ static void InstallAllocBinOpt(BYTE* exe)
 //          - GridInit             (RVA 0x2ADB10, 6B, initializes grid & sets grid+8=1)
 //          - GridTeardown         (RVA 0x294C80, 7B, tears down pathfind grid)
 //        plus grid pointer in cache key, bypass caching when grid==NULL or grid[8]==0,
-//        and per-frame bump in HookedPresentWrap as belt-and-suspenders.
+//        and Steam-only per-frame bump in HookedPresentWrap (Retail mutators are fully audited).
 //   14B: Skip redundant double cell lookup in sub_68E960 (RVA 0x28EC39, 8B)
 //        when ownerLayer ([ctx->ownerObj + 0x454]) == queryLayer ([esp+0x58]).
 // ---------------------------------------------------------------------------
@@ -3128,6 +3193,31 @@ static __forceinline void PfBumpGridCellOrGlobal(
         InterlockedExchangeAdd((volatile LONG*)&g_pfChunkGen[PfChunkIndex(cx, cy)], 2);
         bumped = true;
     }
+    if (!bumped && g_addr && !g_addr->isSteam && gridCell) {
+        const BYTE* pfMgr = *(const BYTE* const*)(g_addr->thePathfindMgrVA);
+        const BYTE* grid  = pfMgr ? *(const BYTE* const*)(pfMgr + 0x28) : NULL;
+        if (grid) {
+            const BYTE* slab = *(const BYTE* const*)(grid + 0x00);
+            int maxX = *(const int*)(grid + 0x14);
+            int maxY = *(const int*)(grid + 0x18);
+            if (slab && maxX >= 0 && maxY >= 0 && maxX < 4096 && maxY < 4096) {
+                DWORD height = (DWORD)(maxY + 1);
+                DWORD totalCells = (DWORD)(maxX + 1) * height;
+                DWORD ptr  = (DWORD)gridCell;
+                DWORD base = (DWORD)slab;
+                if (ptr >= base) {
+                    DWORD diff = ptr - base;
+                    if (diff < totalCells * 0x30u && (diff % 0x30u) == 0) {
+                        DWORD cellIdx = diff / 0x30u;
+                        int cx = (int)(cellIdx / height);
+                        int cy = (int)(cellIdx % height);
+                        InterlockedExchangeAdd((volatile LONG*)&g_pfChunkGen[PfChunkIndex(cx, cy)], 2);
+                        bumped = true;
+                    }
+                }
+            }
+        }
+    }
     if (!bumped) {
         InterlockedExchangeAdd((volatile LONG*)&g_pfCellGen, 2);
     }
@@ -3220,11 +3310,23 @@ static void __declspec(naked) HookedSubgridDescRebuild()
     }
 }
 
+static DWORD g_pfPostUpdCheckFlags = 0;
+
 static void __declspec(naked) HookedGridPostUpdate()
 {
     __asm {
+        cmp  dword ptr [g_pfPostUpdCheckFlags], 0
+        je   L_gpu_bump
+        test ecx, ecx
+        je   L_gpu_bump
+        cmp  byte ptr [ecx + 0x14CE5], 0
+        jne  L_gpu_bump
+        cmp  byte ptr [ecx + 0x14CE4], 0
+        je   L_gpu_skip
+    L_gpu_bump:
         lock add dword ptr [g_pfCellGen], 2
-        jmp dword ptr [g_origGridPostUpdate]
+    L_gpu_skip:
+        jmp  dword ptr [g_origGridPostUpdate]
     }
 }
 
@@ -3446,10 +3548,11 @@ static void InstallPathfindOverlapOpt(BYTE* exe)
         !RangeReadable((DWORD)(exe + chkRva),     16) || memcmp(exe + chkRva,     expChk,     5) != 0) {
         Log("Feature14A SKIP: PathfindOverlapOpt bytes mismatch");
     } else {
-        // Enable 64x64 per-chunk (16x16 cell) versioning ONLY on Retail when PfOverlapOpt=1
-        // and AddObjToCell callsite bytes match (PfOverlapOpt=2 or Steam uses transparent naked global-gen hooks)
+        // Enable 64x64 per-chunk (16x16 cell) versioning and dirty-flag skip ONLY on exact Retail-1.12
+        // when PfOverlapOpt=1 and AddObjToCell callsite bytes match (PfOverlapOpt=2 or Steam uses global-gen hooks)
+        const bool exactRetail = (g_addr == &kRetailAddrs && g_peStamp == kRetailAddrs.timeDateStamp);
         static const BYTE expAddObjCall[10] = { 0xB9, 0xB4, 0x3E, 0xCE, 0x00, 0xE8, 0xC1, 0xBA, 0xFE, 0xFF };
-        if (g_addr == &kRetailAddrs &&
+        if (exactRetail &&
             g_cfgPfOverlapOpt == 1 &&
             RangeReadable((DWORD)(exe + 0x2A7895), 16) &&
             memcmp(exe + 0x2A7895, expAddObjCall, 10) == 0) {
@@ -3459,6 +3562,7 @@ static void InstallPathfindOverlapOpt(BYTE* exe)
             g_pfAddObjRetAddr = 0;
             g_pfChunkEnabled  = false;
         }
+        g_pfPostUpdCheckFlags = g_pfChunkEnabled ? 1u : 0u;
 
         void* fnRem     = g_pfChunkEnabled ? (void*)&HookedRemoveObjFromCells : (void*)&HookedRemoveObjFromCellsGlobal;
         void* fnSetType = g_pfChunkEnabled ? (void*)&HookedSetCellType        : (void*)&HookedSetCellTypeGlobal;
@@ -3572,8 +3676,13 @@ static __forceinline bool PfQueueScanRangeSSE2(const DWORD* buf, DWORD lo, DWORD
     return false;
 }
 
+// Forward declaration for Feature 25 (PfQueueExpand) O(1) contains hook
+static bool PfExpTryContains(const BYTE* queue, DWORD target, BYTE* outFound);
+
 static BYTE __fastcall HookedPfQueueContains(const BYTE* queue, void* /*edx*/, const DWORD* pVal)
 {
+    BYTE expFound = 0;
+    if (PfExpTryContains(queue, *pVal, &expFound)) return expFound;
     DWORD head = *(const DWORD*)(queue + 0x800);
     DWORD tail = *(const DWORD*)(queue + 0x804);
     if (head == tail) return 0;
@@ -3920,6 +4029,451 @@ static DWORD g_desyncRetAddr = 0;
 static DWORD g_lastDesyncLogFrame = 0;
 static DWORD g_lastDesyncDumpFrame = 0;
 
+// ---------------------------------------------------------------------------
+// Feature 25: PfQueueExpand (Path_Manager q1/q2 512 -> 4096 ring + O(1) dedup)
+//   Replaces the engine's fixed 512-entry Path_Manager queues (q1 @ +0x24,
+//   q2 @ +0x82C) with 4096-entry shadow ring buffers and an 8192-slot open-
+//   addressed dedup table (Knuth Algorithm R backward-shift deletion, zero
+//   tombstones). Eliminates silent path-request drops under heavy late-game
+//   congestion while preserving full determinism, XferCRC, and Save/Load.
+//   Note: requires all MP peers to run the same PfQueueExpand and PfQueueQ2PerFrame settings.
+// ---------------------------------------------------------------------------
+static const DWORD PF_EXP_CAP        = 4096u; // ring buffer size (max 4095 active items)
+static const DWORD PF_EXP_MASK       = PF_EXP_CAP - 1u;
+static const DWORD PF_EXP_DEDUP_SZ   = 8192u;
+static const DWORD PF_EXP_DEDUP_MASK = PF_EXP_DEDUP_SZ - 1u;
+
+struct PfExpQueue {
+    DWORD items[PF_EXP_CAP];
+    DWORD head;
+    DWORD tail;
+    DWORD dedupKey[PF_EXP_DEDUP_SZ];
+    DWORD dedupGen[PF_EXP_DEDUP_SZ];
+    DWORD gen;
+    volatile LONG enqCount;
+    volatile LONG dupCount;
+    volatile LONG dropCount;
+    volatile LONG maxOcc;
+};
+
+static PfExpQueue    g_pfExpQ1;
+static PfExpQueue    g_pfExpQ2;
+static void*         g_pfExpOwnerPm = NULL;
+static DWORD         g_pfExpOwnerGen = 0;
+static volatile LONG g_pfExpInstalled = 0;
+
+typedef void (__thiscall *PFN_PathMgrDtor)(void* pm);
+typedef BYTE (__thiscall *PFN_PfMgrEnq)(void* pm, DWORD objId);
+typedef void (__thiscall *PFN_CircularQueueXfer)(void* queue, void* xfer);
+typedef void (__thiscall *PFN_PfMgrProcQueues)(void* pm, DWORD arg);
+static PFN_PathMgrDtor       g_origPathMgrDtor = NULL;
+static PFN_PfMgrEnq          g_origPfMgrEnqQ1 = NULL;
+static PFN_PfMgrEnq          g_origPfMgrEnqQ2 = NULL;
+static PFN_CircularQueueXfer g_origCircularQueueXfer = NULL;
+static PFN_PfMgrProcQueues   g_origPfMgrProcQueues = NULL;
+
+static void PfExpQueueReset(PfExpQueue* q)
+{
+    q->head = 0;
+    q->tail = 0;
+    q->gen++;
+    if (q->gen == 0) {
+        memset(q->dedupGen, 0, sizeof(q->dedupGen));
+        q->gen = 1;
+    }
+}
+
+static __forceinline bool PfExpDedupContains(const PfExpQueue* q, DWORD id)
+{
+    DWORD slot = (id * 2654435761u) & PF_EXP_DEDUP_MASK;
+    DWORD gen = q->gen;
+    while (q->dedupGen[slot] == gen) {
+        if (q->dedupKey[slot] == id) return true;
+        slot = (slot + 1u) & PF_EXP_DEDUP_MASK;
+    }
+    return false;
+}
+
+static __forceinline void PfExpDedupInsert(PfExpQueue* q, DWORD id)
+{
+    DWORD slot = (id * 2654435761u) & PF_EXP_DEDUP_MASK;
+    DWORD gen = q->gen;
+    while (q->dedupGen[slot] == gen) {
+        if (q->dedupKey[slot] == id) return;
+        slot = (slot + 1u) & PF_EXP_DEDUP_MASK;
+    }
+    q->dedupGen[slot] = gen;
+    q->dedupKey[slot] = id;
+}
+
+static __forceinline void PfExpDedupRemove(PfExpQueue* q, DWORD id)
+{
+    DWORD slot = (id * 2654435761u) & PF_EXP_DEDUP_MASK;
+    DWORD gen = q->gen;
+    while (q->dedupGen[slot] == gen) {
+        if (q->dedupKey[slot] == id) {
+            DWORD hole = slot;
+            DWORD cur = (hole + 1u) & PF_EXP_DEDUP_MASK;
+            while (q->dedupGen[cur] == gen) {
+                DWORD home = (q->dedupKey[cur] * 2654435761u) & PF_EXP_DEDUP_MASK;
+                if (((cur - home) & PF_EXP_DEDUP_MASK) >= ((cur - hole) & PF_EXP_DEDUP_MASK)) {
+                    q->dedupKey[hole] = q->dedupKey[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1u) & PF_EXP_DEDUP_MASK;
+            }
+            q->dedupGen[hole] = 0;
+            return;
+        }
+        slot = (slot + 1u) & PF_EXP_DEDUP_MASK;
+    }
+}
+
+static void PfExpQueueRebuildDedup(PfExpQueue* q)
+{
+    q->gen++;
+    if (q->gen == 0) {
+        memset(q->dedupGen, 0, sizeof(q->dedupGen));
+        q->gen = 1;
+    }
+    DWORD i = q->head;
+    DWORD steps = 0;
+    while (i != q->tail && steps < PF_EXP_CAP) {
+        PfExpDedupInsert(q, q->items[i]);
+        i = (i + 1u) & PF_EXP_MASK;
+        steps++;
+    }
+}
+
+static __forceinline void PfExpBind(void* pm)
+{
+    if (pm != g_pfExpOwnerPm) {
+        PfExpQueueReset(&g_pfExpQ1);
+        PfExpQueueReset(&g_pfExpQ2);
+        g_pfExpOwnerPm = pm;
+        g_pfExpOwnerGen++;
+    }
+}
+
+static bool PfExpTryContains(const BYTE* queue, DWORD target, BYTE* outFound)
+{
+    if (!g_pfExpInstalled || !g_pfExpOwnerPm) return false;
+    const BYTE* pm = (const BYTE*)g_pfExpOwnerPm;
+    if (queue == pm + 0x24) {
+        *outFound = PfExpDedupContains(&g_pfExpQ1, target) ? 1 : 0;
+        return true;
+    }
+    if (queue == pm + 0x82C) {
+        *outFound = PfExpDedupContains(&g_pfExpQ2, target) ? 1 : 0;
+        return true;
+    }
+    return false;
+}
+
+static BYTE PfExpEnqueue(PfExpQueue* q, DWORD objId)
+{
+    if (PfExpDedupContains(q, objId)) {
+        q->dupCount++;
+        return 1;
+    }
+    DWORD nextTail = (q->tail + 1u) & PF_EXP_MASK;
+    if (nextTail == q->head) {
+        q->dropCount++;
+        return 0;
+    }
+    q->items[q->tail] = objId;
+    q->tail = nextTail;
+    PfExpDedupInsert(q, objId);
+    q->enqCount++;
+    LONG occ = (LONG)((q->tail - q->head) & PF_EXP_MASK);
+    if (occ > q->maxOcc) q->maxOcc = occ;
+    return 1;
+}
+
+static __forceinline bool PfExpPop(PfExpQueue* q, DWORD* outId)
+{
+    if (q->head == q->tail) return false;
+    DWORD id = q->items[q->head];
+    q->head = (q->head + 1u) & PF_EXP_MASK;
+    PfExpDedupRemove(q, id);
+    *outId = id;
+    return true;
+}
+
+static void __fastcall HookedPathMgrDtor(void* pm, void* /*edx*/)
+{
+    if (g_pfExpInstalled && pm && pm == g_pfExpOwnerPm) {
+        PfExpQueueReset(&g_pfExpQ1);
+        PfExpQueueReset(&g_pfExpQ2);
+        g_pfExpOwnerPm = NULL;
+        g_pfExpOwnerGen++;
+    }
+    g_origPathMgrDtor(pm);
+}
+
+static BYTE __fastcall HookedPfMgrEnqQ1(void* pm, void* /*edx*/, DWORD objId)
+{
+    if (!g_pfExpInstalled) return g_origPfMgrEnqQ1(pm, objId);
+    PfExpBind(pm);
+    return PfExpEnqueue(&g_pfExpQ1, objId);
+}
+
+static BYTE __fastcall HookedPfMgrEnqQ2(void* pm, void* /*edx*/, DWORD objId)
+{
+    if (!g_pfExpInstalled) return g_origPfMgrEnqQ2(pm, objId);
+    PfExpBind(pm);
+    return PfExpEnqueue(&g_pfExpQ2, objId);
+}
+
+static void __fastcall HookedCircularQueueXfer(void* queue, void* /*edx*/, void* xfer)
+{
+    if (!g_pfExpInstalled) {
+        g_origCircularQueueXfer(queue, xfer);
+        return;
+    }
+
+    // Check queue ownership against live Path_Manager BEFORE binding/resetting shadow state
+    BYTE* pfMgr = *(BYTE* const*)(g_addr->thePathfindMgrVA);
+    BYTE* livePm = pfMgr ? *(BYTE* const*)(pfMgr + 0x2C) : NULL;
+    PfExpQueue* q = NULL;
+    if (livePm) {
+        if (queue == livePm + 0x24) q = &g_pfExpQ1;
+        else if (queue == livePm + 0x82C) q = &g_pfExpQ2;
+    }
+    if (!q) {
+        g_origCircularQueueXfer(queue, xfer);
+        return;
+    }
+    PfExpBind(livePm);
+
+    if (!xfer || *(const BYTE*)((const BYTE*)xfer + 8) != 0) return;
+
+    typedef void  (__thiscall *XferVerFn)(void* x, BYTE* verAndMax);
+    typedef void* (__thiscall *XferUintFn)(void* x, DWORD* val);
+    typedef void  (__cdecl    *XferErrFn)(void* x, const char* msg);
+    typedef void  (__cdecl    *XferObjIdFn)(void* x, DWORD* objId);
+
+    void** vt = *(void***)xfer;
+    BYTE ver[2] = { 1, 2 }; // minSupported=1 (legacy 512), maxSupported=2 (expanded 4096)
+    ((XferVerFn)vt[0x18 / 4])(xfer, ver);
+
+    if (ver[1] == 1) {
+        // Legacy v1 Load (native 512-entry ring): migrate FIFO items into expanded ring
+        DWORD lHead = 0, lTail = 0, lCap = 0x200u;
+        void* xfer2 = ((XferUintFn)vt[0x6C / 4])(xfer, &lHead);
+        void** vt2 = *(void***)xfer2;
+        ((XferUintFn)vt2[0x6C / 4])(xfer2, &lTail);
+        ((XferUintFn)vt[0x6C / 4])(xfer, &lCap);
+        PfExpQueueReset(q);
+        if (lCap != 0x200u || lHead >= 512u || lTail >= 512u) {
+            ((XferErrFn)vt[0x8C / 4])(xfer, (const char*)0x00C1889C);
+            return;
+        }
+        XferObjIdFn xferObjId = (XferObjIdFn)0x00545BE0;
+        DWORD idx = lHead;
+        while (idx != lTail) {
+            DWORD id = 0;
+            xferObjId(xfer, &id);
+            PfExpEnqueue(q, id);
+            idx = (idx + 1u) & 0x1FFu;
+        }
+        return;
+    }
+    if (ver[1] != 2) {
+        PfExpQueueReset(q);
+        return;
+    }
+
+    // v2 Save/CRC/Load (4096-entry shadow ring); bit0 of *(xfer+4) == 0 means Load
+    const bool isLoad = ((*(const BYTE*)((const BYTE*)xfer + 4) & 1u) == 0u);
+    void* xfer2 = ((XferUintFn)vt[0x6C / 4])(xfer, &q->head);
+    void** vt2 = *(void***)xfer2;
+    ((XferUintFn)vt2[0x6C / 4])(xfer2, &q->tail);
+
+    DWORD cap = PF_EXP_CAP;
+    ((XferUintFn)vt[0x6C / 4])(xfer, &cap);
+    if (cap != PF_EXP_CAP || q->head >= PF_EXP_CAP || q->tail >= PF_EXP_CAP) {
+        PfExpQueueReset(q);
+        ((XferErrFn)vt[0x8C / 4])(xfer, (const char*)0x00C1889C);
+        return;
+    }
+
+    XferObjIdFn xferObjId = (XferObjIdFn)0x00545BE0;
+    DWORD i = q->head;
+    while (i != q->tail) {
+        xferObjId(xfer, &q->items[i]);
+        i = (i + 1u) & PF_EXP_MASK;
+    }
+    if (isLoad) {
+        PfExpQueueRebuildDedup(q);
+    }
+}
+
+static BYTE* PfExpFindObjectById(DWORD objId)
+{
+    if (objId == 0) return NULL;
+    BYTE* gameLogic = *(BYTE* const*)(g_addr->theGameLogicVA);
+    if (!gameLogic) return NULL;
+
+    typedef void (__thiscall *LockFn)(void* mtx, const char* tag);
+    typedef void (__thiscall *UnlockFn)(void* mtx, int arg);
+    LockFn   lockFn   = (LockFn)0x00A2AF50;
+    UnlockFn unlockFn = (UnlockFn)0x00A2B000;
+    void*    mtx      = (void*)0x00CD8D80;
+
+    lockFn(mtx, (const char*)0x00C187AC);
+    BYTE* foundObj = NULL;
+    DWORD bucketCount = *(const DWORD*)(gameLogic + 0xC4);
+    void** buckets    = *(void***)(gameLogic + 0xC0);
+    if (bucketCount != 0 && buckets) {
+        DWORD idx = FastModU32(objId, bucketCount);
+        BYTE* node = (BYTE*)buckets[idx];
+        while (node) {
+            if (*(const DWORD*)node == objId) {
+                foundObj = *(BYTE**)(node + 4);
+                break;
+            }
+            node = *(BYTE**)(node + 8);
+        }
+    }
+    unlockFn(mtx, 1);
+    return foundObj;
+}
+
+static void __fastcall HookedPfMgrProcessQueues(void* pmVoid, void* /*edx*/, DWORD unusedArg)
+{
+    if (!g_pfExpInstalled) {
+        g_origPfMgrProcQueues(pmVoid, unusedArg);
+        return;
+    }
+
+    BYTE* pm = (BYTE*)pmVoid;
+    PfExpBind(pm);
+    const DWORD startGen = g_pfExpOwnerGen;
+
+    *(DWORD*)(pm + 0x18) = 0;
+    *(DWORD*)(pm + 0x1C) = 0;
+    *(DWORD*)(pm + 0x20) = 0;
+
+    typedef void (__thiscall *PreUpdateFn)(void* pmPtr);
+    typedef void (__thiscall *AIRecomputeFn)(void* ai);
+    typedef void (__thiscall *PathRecomputeFn)(void* path);
+
+    ((PreUpdateFn)0x006B4160)(pm);
+    if (g_pfExpOwnerPm != pm || g_pfExpOwnerGen != startGen) return;
+
+    // Drain Q1 (high-priority / player & new path requests) up to per-frame budget
+    while (g_pfExpQ1.head != g_pfExpQ1.tail) {
+        BYTE* globalData = *(BYTE* const*)0x00CE3E2C;
+        if (!globalData || *(const DWORD*)(pm + 0x18) >= *(const DWORD*)(globalData + 4)) break;
+        DWORD objId = 0;
+        if (!PfExpPop(&g_pfExpQ1, &objId)) break;
+        if (objId != 0) {
+            BYTE* obj = PfExpFindObjectById(objId);
+            if (obj) {
+                void* ai = *(void**)(obj + 0x374);
+                if (ai) {
+                    ((AIRecomputeFn)0x0070D950)(ai);
+                    if (g_pfExpOwnerPm != pm || g_pfExpOwnerGen != startGen) return;
+                }
+            }
+        }
+    }
+
+    // Drain Q2 (obstacle avoidance / repath queue) up to per-frame budget & Q2 cap
+    int q2Done = 0;
+    int q2Cap  = g_cfgPfQueueQ2PerFrame;
+    while (g_pfExpQ2.head != g_pfExpQ2.tail) {
+        BYTE* globalData = *(BYTE* const*)0x00CE3E2C;
+        if (!globalData || *(const DWORD*)(pm + 0x18) >= *(const DWORD*)(globalData + 4)) break;
+        if (q2Done >= q2Cap) break;
+        DWORD objId = 0;
+        if (!PfExpPop(&g_pfExpQ2, &objId)) break;
+        if (objId != 0) {
+            BYTE* obj = PfExpFindObjectById(objId);
+            if (obj) {
+                BYTE* ai = *(BYTE**)(obj + 0x374);
+                if (ai) {
+                    void* path = *(void**)(ai + 0x150);
+                    if (path) {
+                        ((PathRecomputeFn)0x006B1F50)(path);
+                        if (g_pfExpOwnerPm != pm || g_pfExpOwnerGen != startGen) return;
+                        q2Done++;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void LogPfQueueExpandStats()
+{
+    if (!g_pfExpInstalled) return;
+    LONG occ1 = (LONG)((g_pfExpQ1.tail - g_pfExpQ1.head) & PF_EXP_MASK);
+    LONG occ2 = (LONG)((g_pfExpQ2.tail - g_pfExpQ2.head) & PF_EXP_MASK);
+    if (g_pfExpQ1.enqCount + g_pfExpQ2.enqCount > 0) {
+        Log("PfQueueExpand: cap=%u q2Cap=%d q1(enq=%ld dup=%ld drop=%ld max=%ld occ=%ld) q2(enq=%ld dup=%ld drop=%ld max=%ld occ=%ld)",
+            (unsigned)PF_EXP_CAP, g_cfgPfQueueQ2PerFrame,
+            g_pfExpQ1.enqCount, g_pfExpQ1.dupCount, g_pfExpQ1.dropCount, g_pfExpQ1.maxOcc, occ1,
+            g_pfExpQ2.enqCount, g_pfExpQ2.dupCount, g_pfExpQ2.dropCount, g_pfExpQ2.maxOcc, occ2);
+    }
+}
+
+static void InstallPfQueueExpand(BYTE* exe)
+{
+    if (g_addr != &kRetailAddrs || g_peStamp != kRetailAddrs.timeDateStamp) {
+        Log("Feature25 SKIP: PfQueueExpand requires exact Retail-1.12 TimeDateStamp 0x%08X",
+            kRetailAddrs.timeDateStamp);
+        return;
+    }
+    if (!g_addr->pfMgrDtorRva || !g_addr->pfMgrEnqQ1Rva || !g_addr->pfMgrEnqQ2Rva ||
+        !g_addr->pfMgrQueueXferRva || !g_addr->pfMgrProcQueuesRva) {
+        return;
+    }
+
+    BYTE* pDtor = exe + g_addr->pfMgrDtorRva;
+    BYTE* pQ1   = exe + g_addr->pfMgrEnqQ1Rva;
+    BYTE* pQ2   = exe + g_addr->pfMgrEnqQ2Rva;
+    BYTE* pXfer = exe + g_addr->pfMgrQueueXferRva;
+    BYTE* pProc = exe + g_addr->pfMgrProcQueuesRva;
+
+    static const BYTE expDtor[7] = { 0x53, 0x8B, 0xD9, 0x56, 0x8D, 0x73, 0x14 };
+    static const BYTE expQ1[8]   = { 0x56, 0x8D, 0x71, 0x24, 0x8D, 0x44, 0x24, 0x08 };
+    static const BYTE expQ2[7]   = { 0x56, 0x8D, 0xB1, 0x2C, 0x08, 0x00, 0x00 };
+    static const BYTE expXfer[7] = { 0x51, 0x55, 0x56, 0x8B, 0x74, 0x24, 0x10 };
+    static const BYTE expProc[6] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8 };
+
+    if (!RangeReadable((DWORD)pDtor, 16) || memcmp(pDtor, expDtor, sizeof(expDtor)) != 0 ||
+        !RangeReadable((DWORD)pQ1,   16) || memcmp(pQ1,   expQ1,   sizeof(expQ1))   != 0 ||
+        !RangeReadable((DWORD)pQ2,   16) || memcmp(pQ2,   expQ2,   sizeof(expQ2))   != 0 ||
+        !RangeReadable((DWORD)pXfer, 16) || memcmp(pXfer, expXfer, sizeof(expXfer)) != 0 ||
+        !RangeReadable((DWORD)pProc, 16) || memcmp(pProc, expProc, sizeof(expProc)) != 0) {
+        Log("Feature25 SKIP: PfQueueExpand bytes mismatch");
+        return;
+    }
+
+    PfExpQueueReset(&g_pfExpQ1);
+    PfExpQueueReset(&g_pfExpQ2);
+    g_pfExpOwnerPm = NULL;
+
+    // Install all 5 as inline hooks with saved trampolines; hooks pass through to orig
+    // until InterlockedExchange(&g_pfExpInstalled, 1) publishes atomic all-or-nothing activation.
+    bool ok =
+        InstallInlineHook(pDtor, (void*)&HookedPathMgrDtor,        7, (void**)&g_origPathMgrDtor) &&
+        InstallInlineHook(pXfer, (void*)&HookedCircularQueueXfer,  7, (void**)&g_origCircularQueueXfer) &&
+        InstallInlineHook(pQ1,   (void*)&HookedPfMgrEnqQ1,         8, (void**)&g_origPfMgrEnqQ1) &&
+        InstallInlineHook(pQ2,   (void*)&HookedPfMgrEnqQ2,         7, (void**)&g_origPfMgrEnqQ2) &&
+        InstallInlineHook(pProc, (void*)&HookedPfMgrProcessQueues, 6, (void**)&g_origPfMgrProcQueues);
+
+    if (ok) {
+        InterlockedExchange(&g_pfExpInstalled, 1);
+        Log("Feature25 installed: PfQueueExpand (cap=%u q2PerFrame=%d O(1) dedup; MP peers must match both) @ q1=%p q2=%p proc=%p",
+            (unsigned)PF_EXP_CAP, g_cfgPfQueueQ2PerFrame, pQ1, pQ2, pProc);
+    } else {
+        Log("Feature25 install FAILED (all hooks remain in pass-through to native queues)");
+    }
+}
+
 static void __stdcall RecordFrameCrc(DWORD crc)
 {
     DWORD frame = 0, mode = 0;
@@ -3929,6 +4483,13 @@ static void __stdcall RecordFrameCrc(DWORD crc)
     e.frame = frame;
     e.crc   = crc;
     e.mode  = mode;
+    if (g_cfgPerfLog) {
+        static DWORD s_lastPerfCrcFrame = 0xFFFFFFFFu;
+        if (frame != s_lastPerfCrcFrame && (frame == 100 || frame == 300 || (frame > 0 && (frame % 500) == 0))) {
+            s_lastPerfCrcFrame = frame;
+            Log("PerfCRC: frame=%u crc=0x%08X mode=%u", frame, crc, mode);
+        }
+    }
 }
 
 static void __declspec(naked) CrcSampleDetour()
@@ -7950,9 +8511,18 @@ static DWORD WINAPI InstallerThread(LPVOID)
             InstallPfStrategyPoolOpt(exe);
         }
 
+        // Feature 25: PfQueueExpand (4096-entry Path_Manager q1/q2 rings + O(1) dedup)
+        if (g_cfgPfQueueExpand) {
+            InstallPfQueueExpand(exe);
+        }
+
         // Feature 22: PathBackoff (Phase 4C Tier 2B-1 INI-gated congestion backoff, MP-bypassed)
         if (g_cfgPathBackoff) {
-            InstallPathBackoff(exe);
+            if (g_pfExpInstalled) {
+                Log("Feature22 SKIP: superseded by Feature25 PfQueueExpand");
+            } else {
+                InstallPathBackoff(exe);
+            }
         }
 
         // Feature 9: DesyncLog multiplayer CRC mismatch forensics + CRC ring buffer
@@ -7997,9 +8567,9 @@ static DWORD WINAPI InstallerThread(LPVOID)
         if (wd) CloseHandle(wd);
     }
 
-    Log("RA3Fix v4.4 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d astaropt=%d pfpool=%d pfbackoff=%d lanfix=%d lanext=%d actpair=%d objflt=%d audiofix=%d teamfix=%d objnull=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
+    Log("RA3Fix v4.5 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d astaropt=%d pfpool=%d pfqexp=%d(q2=%d) pfbackoff=%d lanfix=%d lanext=%d actpair=%d objflt=%d audiofix=%d teamfix=%d objnull=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
         g_addr ? g_addr->name : "UNKNOWN", exe, g_cfgChainDXVK, g_cfgBindCCD0, g_cfgHighPrio,
-        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgAStarOpt, g_cfgPfStrategyPoolOpt, g_cfgPathBackoff, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgTeamUafFix, g_cfgObjLookupNullFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
+        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgAStarOpt, g_cfgPfStrategyPoolOpt, g_cfgPfQueueExpand, g_cfgPfQueueQ2PerFrame, g_cfgPathBackoff, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgTeamUafFix, g_cfgObjLookupNullFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
         g_cfgPerfLog, g_cfgLuaBench, g_cfgAptLog, g_cfgAptCli);
     return 0;
 }
@@ -8048,7 +8618,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         g_realCreate9Ex = (PFN_Direct3DCreate9Ex)GetProcAddress(g_realD3D9, "Direct3DCreate9Ex");
         if (!g_realCreate9) return FALSE;
 
-        Log("RA3Fix v4.4 loaded, backend=%s (%p)", loadedDxvk ? "DXVK" : "System32", g_realD3D9);
+        Log("RA3Fix v4.5 loaded, backend=%s (%p)", loadedDxvk ? "DXVK" : "System32", g_realD3D9);
 
         HANDLE th = CreateThread(NULL, 0, InstallerThread, NULL, 0, NULL);
         if (th) CloseHandle(th);
