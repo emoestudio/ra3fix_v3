@@ -185,6 +185,7 @@ struct Phase5Addrs {
     // F29: AIGroupOpt v3
     DWORD theAIVA;
     DWORD aiGroupOnEmptyVA;
+    DWORD aiGroupAllocVA;
     DWORD aiGroupAddRva;
     DWORD aiGroupRemoveRva;
     DWORD aiGroupDtorRva;
@@ -198,6 +199,7 @@ struct Phase5Addrs {
     DWORD quadPdataGetObjRva;
     DWORD quadFilterChainPassVA;
     DWORD quadDefaultDistFnVA;
+    DWORD quadAppendGrowVA;
 
     // F31: WeaponTargetScanOpt v2
     DWORD weaponTargetScanRva;
@@ -225,6 +227,7 @@ struct Phase5Addrs {
     DWORD populateTeamGroupRva;
     DWORD aiGroupVtableVA;
     DWORD float10Rva;
+    DWORD teamIdleHelperVA;
 };
 
 static const Phase5Addrs kRetailP5 = {
@@ -236,10 +239,10 @@ static const Phase5Addrs kRetailP5 = {
     // F28
     0x5945D0u, 0x595110u,
     // F29
-    0x00CE8908u, 0x008139F0u,
+    0x00CE8908u, 0x008139F0u, 0x004169E0u,
     0x4217C0u, 0x415020u, 0x414FA0u, 0x2DDED0u, 0x2FCD20u, 0x415131u,
     // F30
-    0x596AD0u, 0x5968A0u, 0x3C25A0u, 0x00994280u, 0x00994690u,
+    0x596AD0u, 0x5968A0u, 0x3C25A0u, 0x00994280u, 0x00994690u, 0x004E4B70u,
     // F31
     0x2F7D90u, 0x323E10u, 0x4805C0u, 0x429810u, 0x429640u, 0x41FA70u, 0x4266D0u,
     // F32
@@ -247,7 +250,7 @@ static const Phase5Addrs kRetailP5 = {
     // F33
     0x30CAC0u, 0x2EF740u, 0x4351E0u, 0x3DF6C0u,
     0x405410u, 0x405460u, 0x4211E0u, 0x43C8D0u,
-    0x00C5A00Cu, 0x7E66D4u
+    0x00C5A00Cu, 0x7E66D4u, 0x00838810u
 };
 
 static const Phase5Addrs kSteamP5 = {
@@ -259,10 +262,10 @@ static const Phase5Addrs kSteamP5 = {
     // F28
     0x725860u, 0x7263A0u,
     // F29
-    0x00CEDA98u, 0x00851BD0u,
+    0x00CEDA98u, 0x00851BD0u, 0u,
     0x45F950u, 0x453200u, 0x453180u, 0x31C410u, 0x33B130u, 0x453311u,
     // F30
-    0x727D60u, 0x727B30u, 0x4008F0u, 0x00B25520u, 0x00B25920u,
+    0x727D60u, 0x727B30u, 0x4008F0u, 0x00B25520u, 0x00B25920u, 0u,
     // F31
     0x3361A0u, 0x6FD530u, 0x6F8B40u, 0x467980u, 0x4677B0u, 0x45DC00u, 0x464860u,
     // F32
@@ -270,7 +273,7 @@ static const Phase5Addrs kSteamP5 = {
     // F33
     0x34AED0u, 0x32DAF0u, 0x473350u, 0x41D9E0u,
     0x4435D0u, 0x443620u, 0x45F370u, 0x47A980u,
-    0x00C60F94u, 0x7E6684u
+    0x00C60F94u, 0x7E6684u, 0u
 };
 
 struct GameBuildAddrs {
@@ -335,6 +338,7 @@ struct GameBuildAddrs {
     DWORD pfQueueContainsRva;
     DWORD pfJobWorkerRva;
     DWORD pfBackoffCallRva;
+    DWORD pfBackoffTargetRva;
     DWORD pfAddObjCallRva;
     DWORD pfCellPoolVA;
     const PfStrategyAddrs* pfStrat;
@@ -361,7 +365,7 @@ static const GameBuildAddrs kRetailAddrs = {
     0x598010u, 0x5980E0u, 0x5982B0u, 0x5985E0u, 0x597D60u, 0x598330u,
     0x0DC740u, 0x0D9280u, 0x0E39C0u,
     0x2969D0u, 0x28AA20u, 0x28D340u,
-    0x2A2350u, 0x29D8CEu,
+    0x2A2350u, 0x29D8CEu, 0x298960u,
     0x2A7895u, 0x00CE3EB4u, &kRetailPfStrat,
     0x469D00u,
     0x2927D0u, 0x292830u, 0x2928A0u, 0x28D380u, 0x2B45F0u,
@@ -382,7 +386,7 @@ static const GameBuildAddrs kSteamAddrs = {
     0x7292A0u, 0x729370u, 0x729540u, 0x729870u, 0x728FF0u, 0x7295C0u,
     0x11E0F0u, 0x11B060u, 0x1253F0u,
     0x2D53B0u, 0x2C9450u, 0x2CBD90u,
-    0x2E0CE0u, 0x2DC25Eu,
+    0x2E0CE0u, 0x2DC25Eu, 0x2D7340u,
     0x2E6225u, 0x00CE9044u, &kSteamPfStrat,
     0x4A78F0u,
     0x2D11A0u, 0x2D1200u, 0x2D1270u, 0x2CBDD0u, 0x2F2F80u,
@@ -4237,15 +4241,40 @@ static BYTE __fastcall HookedPathBackoffCall(BYTE* ai, void* /*edx*/, DWORD arg1
     return origFn(ai, arg1, arg2);
 }
 
+static __forceinline bool CheckRel32Target(const BYTE* callSite, const BYTE* expectedTarget)
+{
+    if (callSite[0] != 0xE8) return false;
+    INT32 rel = 0;
+    memcpy(&rel, callSite + 1, 4);
+    return (const BYTE*)((uintptr_t)(callSite + 5) + (intptr_t)rel) == expectedTarget;
+}
+
+static __forceinline bool CheckRel32TargetOrExec(const BYTE* callSite, DWORD expectedVA)
+{
+    if (callSite[0] != 0xE8) return false;
+    INT32 rel = 0;
+    memcpy(&rel, callSite + 1, 4);
+    uintptr_t target = (uintptr_t)(callSite + 5) + (intptr_t)rel;
+    if (expectedVA != 0u) {
+        return target == (uintptr_t)expectedVA;
+    }
+    MEMORY_BASIC_INFORMATION mbi;
+    return VirtualQuery((LPCVOID)target, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+           mbi.State == MEM_COMMIT &&
+           (mbi.Protect & PAGE_GUARD) == 0 &&
+           (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+}
+
 static void InstallPathBackoff(BYTE* exe)
 {
-    if (!g_addr->pfBackoffCallRva) return;
+    if (!g_addr->pfBackoffCallRva || !g_addr->pfBackoffTargetRva) return;
     if (g_peStamp != g_addr->timeDateStamp) {
         Log("Feature22 SKIP: requires exact %s TimeDateStamp 0x%08X (got 0x%08X)",
             g_addr->name, g_addr->timeDateStamp, g_peStamp);
         return;
     }
     BYTE* callSite = exe + g_addr->pfBackoffCallRva;
+    BYTE* expectedTarget = exe + g_addr->pfBackoffTargetRva;
     // Verify 11B context (Retail 0x0069D8CC..0x0069D8D6 / Steam 0x006DC25C..0x006DC266):
     //   8B CE                mov ecx, esi
     //   E8 ?? ?? ?? ??       call RecalcPath_QueueA (Retail 0x00698960 / Steam 0x006D7340)
@@ -4255,16 +4284,12 @@ static void InstallPathBackoff(BYTE* exe)
     static const BYTE expTail[4] = { 0x84, 0xC0, 0x75, 0x07 };
     if (!RangeReadable((DWORD)(callSite - 2), 16) ||
         memcmp(callSite - 2, expHead, sizeof(expHead)) != 0 ||
+        !CheckRel32Target(callSite, expectedTarget) ||
         memcmp(callSite + 5, expTail, sizeof(expTail)) != 0) {
         Log("Feature22 SKIP: PathBackoff callsite bytes mismatch at %p", callSite);
         return;
     }
-    DWORD origVA = (DWORD)(callSite + 5) + *(DWORD*)(callSite + 1);
-    if (!RangeReadable(origVA, 16)) {
-        Log("Feature22 SKIP: PathBackoff target %p not readable", (void*)origVA);
-        return;
-    }
-    g_pfBackoffOrigVA = origVA;
+    g_pfBackoffOrigVA = (DWORD)(uintptr_t)expectedTarget;
     if (InstallRawCall(callSite, (void*)&HookedPathBackoffCall)) {
         Log("Feature22 installed: PathBackoff (period=%d qMin=%d, MP-bypassed) @ %p (orig=%p)",
             g_cfgPathBackoffPeriod, g_cfgPathBackoffQueueMin, callSite, (void*)g_pfBackoffOrigVA);
@@ -5446,14 +5471,6 @@ static void __fastcall QuadtreeQueryDetour(
     QuadtreeQueryImpl(results, node, stride, minX, minY, maxX, maxY, originX, originY, cellSize, q);
 }
 
-static __forceinline bool CheckRel32Target(const BYTE* callSite, const BYTE* expectedTarget)
-{
-    if (callSite[0] != 0xE8 && callSite[0] != 0xE9) return false;
-    INT32 rel = 0;
-    memcpy(&rel, callSite + 1, 4);
-    return (const BYTE*)((uintptr_t)(callSite + 5) + (intptr_t)rel) == expectedTarget;
-}
-
 static void InstallQuadtreeQueryOpt(BYTE* exe)
 {
     if (!g_addr->p5 || g_peStamp != g_addr->timeDateStamp || !g_addr->p5->quadtreeQueryRva) return;
@@ -5484,9 +5501,10 @@ static void InstallQuadtreeQueryOpt(BYTE* exe)
     }
     g_f30PdataGetObjFn       = (void*)pGetObj;
     g_f30ResultsAppendFn     = (void*)pAppend;
-    // Skip only the 4-byte rel32 of the vector-growth call at +57..+60 (opcode 0xE8 at +56 is checked)
+    // Verify vector-growth call target at +56 (exact on Retail; executable page on Steam if unpinned)
     g_f30InlineResultsAppend = RangeReadable((DWORD)(uintptr_t)pAppend, sizeof(expResultsAppend104)) &&
-                               memcmp(pAppend, expResultsAppend104, 57) == 0 &&
+                               memcmp(pAppend, expResultsAppend104, 56) == 0 &&
+                               CheckRel32TargetOrExec(pAppend + 56, p5->quadAppendGrowVA) &&
                                memcmp(pAppend + 61, expResultsAppend104 + 61, sizeof(expResultsAppend104) - 61) == 0;
     g_f30DevirtPdataGetObj   = RangeReadable((DWORD)(uintptr_t)pGetObj, sizeof(expPdataGetObj4)) &&
                                memcmp(pGetObj, expPdataGetObj4, sizeof(expPdataGetObj4)) == 0;
@@ -6271,12 +6289,14 @@ static void InstallTeamIdleGroupOpt(BYTE* exe)
 
     bool okIdle =
         RangeReadable((DWORD)(uintptr_t)pFn, sizeof(exp70CAC0)) &&
-        memcmp(pFn, exp70CAC0, 78) == 0 &&
+        memcmp(pFn, exp70CAC0, 77) == 0 &&
+        CheckRel32TargetOrExec(pFn + 77, p5->teamIdleHelperVA) &&
         memcmp(pFn + 82, exp70CAC0 + 82, 2) == 0 &&
         *(const DWORD*)(pFn + 84) == p5->theAIVA &&
         pFn[88] == exp70CAC0[88] &&
         CheckRel32Target(pFn + 89, pCreateGrp) &&
-        memcmp(pFn + 94, exp70CAC0 + 94, 33) == 0 &&
+        memcmp(pFn + 94, exp70CAC0 + 94, 32) == 0 &&
+        CheckRel32TargetOrExec(pFn + 126, p5->teamIdleHelperVA) &&
         memcmp(pFn + 131, exp70CAC0 + 131, 7) == 0 &&
         CheckRel32Target(pFn + 138, pModGetTeam) &&
         memcmp(pFn + 143, exp70CAC0 + 143, 2) == 0 &&
@@ -9751,7 +9771,8 @@ static void InstallAIGroupOpt(BYTE* exe)
         RangeReadable((DWORD)(uintptr_t)pAdd, sizeof(expAddFull)) &&
         memcmp(pAdd, expAddFull, 94) == 0 &&
         CheckRel32Target(pAdd + 94, pKindOf) &&
-        memcmp(pAdd + 99, expAddFull + 99, 30) == 0 &&
+        memcmp(pAdd + 99, expAddFull + 99, 29) == 0 &&
+        CheckRel32TargetOrExec(pAdd + 128, p5->aiGroupAllocVA) &&
         memcmp(pAdd + 133, expAddFull + 133, 31) == 0 &&
         CheckRel32Target(pAdd + 164, pEnter) &&
         memcmp(pAdd + 169, expAddFull + 169, sizeof(expAddFull) - 169) == 0;
