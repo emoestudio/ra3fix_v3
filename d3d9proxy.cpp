@@ -1669,6 +1669,7 @@ static int CmpDouble(const void* a, const void* b)
 }
 
 static void LogPfQueueExpandStats();
+static void LogQuadtreeQueryOptStats();
 
 static void FlushPerfWindow(LARGE_INTEGER now)
 {
@@ -1812,6 +1813,7 @@ static void FlushPerfWindow(LARGE_INTEGER now)
             }
         }
         LogPfQueueExpandStats();
+        LogQuadtreeQueryOptStats();
     }
     g_ftCount = 0;
     g_ftExcludedLong = 0;
@@ -5139,6 +5141,463 @@ static bool g_f30InlineResultsAppend = false;
 static bool g_f30DevirtPdataGetObj   = false;
 static void* g_f30PdataGetObjFn      = NULL;
 static void* g_f30ResultsAppendFn    = NULL;
+static bool g_f30DevirtMode0         = false;
+
+// ---------------------------------------------------------------------------
+// Feature 30 v3: 100% Order-Preserving Flat Cell Shadow Array (Step 2J)
+//   Tracks multi-entry cells (count >= 2) in tail-to-head contiguous arrays
+//   so QuadtreeQueryImpl iterates head-to-tail (i = n-1..0) with zero serial
+//   pointer-chasing while preserving 100% bit-exact order and determinism.
+// ---------------------------------------------------------------------------
+enum {
+    QUAD_SHADOW_MAX_CELLS  = 4096,
+    QUAD_SHADOW_HASH_SIZE  = 16384,
+    QUAD_SHADOW_HASH_MASK  = 16383,
+    QUAD_SHADOW_INLINE_CAP = 16
+};
+static const WORD  QUAD_SHADOW_EMPTY    = 0xFFFFu;
+static const DWORD QUAD_SHADOW_FREE_END = 0xFFFFFFFFu;
+
+struct QuadShadowItem {
+    BYTE* entry;
+    void* pdata;
+};
+
+struct QuadShadowCell {
+    BYTE*           curNode;
+    BYTE*           headEntry;
+    DWORD           count;
+    DWORD           cap;
+    QuadShadowItem* items;
+    QuadShadowItem* overflowBuf;
+    DWORD           overflowCap;
+    DWORD           nextFree;
+    QuadShadowItem  inlineBuf[QUAD_SHADOW_INLINE_CAP];
+};
+
+static QuadShadowCell     g_f30Cells[QUAD_SHADOW_MAX_CELLS];
+static WORD               g_f30Hash[QUAD_SHADOW_HASH_SIZE];
+static DWORD              g_f30FreeHead       = QUAD_SHADOW_FREE_END;
+static DWORD              g_f30LiveCells      = 0;
+static volatile LONG      g_f30ShadowEnabled    = 0;
+static volatile LONG      g_f30ShadowDisabled   = 0;
+static volatile LONG      g_f30ShadowDirty      = 0;
+static volatile LONG      g_f30OwnerTid         = 0;
+static volatile DWORD     g_f30ShadowGen        = 1;
+static volatile DWORD     g_f30LastNonOwnerTick = 0;
+static int                g_f30QueryDepth       = 0;
+static DWORD              g_f30RearmCount       = 0;
+static volatile LONG      g_f30NonOwnerLogged   = 0;
+
+static unsigned __int64   g_f30ShadowHits      = 0;
+static unsigned __int64   g_f30ShadowMisses    = 0;
+static unsigned __int64   g_f30ShadowGenBreaks = 0;
+static unsigned __int64   g_f30ShadowEvicts    = 0;
+static unsigned __int64   g_f30ShadowFlushes   = 0;
+static unsigned __int64   g_f30ShadowGrows     = 0;
+static unsigned __int64   g_f30ShadowPoolFull  = 0;
+static volatile LONG      g_f30NonOwnerCalls   = 0;
+
+typedef void (__thiscall *PFN_QuadInsertRemove)(void* self, BYTE* entry);
+typedef void (__thiscall *PFN_QuadClear)(void* self);
+static PFN_QuadInsertRemove g_origQuadInsert = NULL;
+static PFN_QuadInsertRemove g_origQuadRemove = NULL;
+static PFN_QuadClear        g_origQuadClear  = NULL;
+
+struct QuadQueryDepthGuard {
+    bool active;
+    __forceinline QuadQueryDepthGuard(bool a) : active(a) { if (active) ++g_f30QueryDepth; }
+    __forceinline ~QuadQueryDepthGuard() { if (active) --g_f30QueryDepth; }
+};
+
+static __forceinline DWORD QuadShadowHashKey(BYTE* node)
+{
+    DWORD x = ((DWORD)(uintptr_t)node) >> 3;
+    x *= 0x9E3779B1u;
+    return (x >> 18) & QUAD_SHADOW_HASH_MASK;
+}
+
+static void QuadShadowResetAll()
+{
+    memset(g_f30Hash, 0xFF, sizeof(g_f30Hash));
+    for (DWORD i = 0; i < QUAD_SHADOW_MAX_CELLS; ++i) {
+        QuadShadowCell* c = &g_f30Cells[i];
+        c->curNode   = NULL;
+        c->headEntry = NULL;
+        c->count     = 0;
+        c->cap       = QUAD_SHADOW_INLINE_CAP;
+        c->items     = c->inlineBuf;
+        // Preserve c->overflowBuf / c->overflowCap for UAF-free reuse
+        c->nextFree  = (i + 1u < QUAD_SHADOW_MAX_CELLS) ? (i + 1u) : QUAD_SHADOW_FREE_END;
+    }
+    g_f30FreeHead  = 0;
+    g_f30LiveCells = 0;
+}
+
+static void QuadShadowInit()
+{
+    g_f30ShadowEnabled    = 0;
+    g_f30ShadowDisabled   = 0;
+    g_f30ShadowDirty      = 0;
+    g_f30OwnerTid         = 0;
+    g_f30ShadowGen        = 1;
+    g_f30LastNonOwnerTick = 0;
+    g_f30QueryDepth       = 0;
+    g_f30RearmCount       = 0;
+    g_f30NonOwnerLogged   = 0;
+    for (DWORD i = 0; i < QUAD_SHADOW_MAX_CELLS; ++i) {
+        g_f30Cells[i].overflowBuf = NULL;
+        g_f30Cells[i].overflowCap = 0;
+    }
+    QuadShadowResetAll();
+}
+
+static void QuadShadowFlushAll()
+{
+    ++g_f30ShadowGen;
+    QuadShadowResetAll();
+    ++g_f30ShadowFlushes;
+}
+
+static void QuadShadowTryRearmOnOwner()
+{
+    if (g_f30QueryDepth > 0 || g_f30ShadowDisabled || !g_f30ShadowDirty) return;
+    DWORD now = GetTickCount();
+    DWORD lastTick = g_f30LastNonOwnerTick;
+    if ((DWORD)(now - lastTick) < 200u) return;
+    if (g_f30RearmCount >= 16u) {
+        LONG prevDis = InterlockedExchange(&g_f30ShadowDisabled, 1);
+        InterlockedIncrement((volatile LONG*)&g_f30ShadowGen);
+        if (prevDis == 0) {
+            Log("Feature30 WARN: QuadtreeQueryOpt v3 shadow permanently disabled after %lu non-owner re-arms (nonOwner=%ld)",
+                (unsigned long)g_f30RearmCount, (long)g_f30NonOwnerCalls);
+        }
+        return;
+    }
+    LONG callsSnap = InterlockedCompareExchange(&g_f30NonOwnerCalls, 0, 0);
+    QuadShadowFlushAll();
+    ++g_f30RearmCount;
+    InterlockedExchange(&g_f30ShadowDirty, 0);
+    if (InterlockedCompareExchange(&g_f30NonOwnerCalls, 0, 0) != callsSnap) {
+        InterlockedExchange(&g_f30ShadowDirty, 1);
+        InterlockedIncrement((volatile LONG*)&g_f30ShadowGen);
+    } else {
+        Log("Feature30 INFO: QuadtreeQueryOpt v3 shadow flushed & re-armed on owner thread (rearm=%lu nonOwner=%ld)",
+            (unsigned long)g_f30RearmCount, (long)callsSnap);
+    }
+}
+
+static __forceinline bool QuadShadowCheckOwnerThread()
+{
+    if (!g_f30ShadowEnabled || g_f30ShadowDisabled) return false;
+    DWORD tid = __readfsdword(0x24);
+    LONG owner = g_f30OwnerTid;
+    if (owner == (LONG)tid) {
+        if (g_f30ShadowDirty) {
+            QuadShadowTryRearmOnOwner();
+            if (g_f30ShadowDirty || g_f30ShadowDisabled) return false;
+        }
+        return true;
+    }
+    // Non-owner or pre-owner mutation (e.g. map loader thread before %StartGame):
+    // never touch g_f30Cells/g_f30Hash from non-owner; defer flush & re-arm to owner thread.
+    InterlockedIncrement(&g_f30NonOwnerCalls);
+    InterlockedExchange((volatile LONG*)&g_f30LastNonOwnerTick, (LONG)GetTickCount());
+    InterlockedExchange(&g_f30ShadowDirty, 1);
+    InterlockedIncrement((volatile LONG*)&g_f30ShadowGen);
+    if (owner != 0 && InterlockedCompareExchange(&g_f30NonOwnerLogged, 1, 0) == 0) {
+        Log("Feature30 INFO: QuadtreeQueryOpt v3 non-owner mutation (tid=%lu owner=%ld), pausing shadow until quiescence",
+            (unsigned long)tid, (long)owner);
+    }
+    return false;
+}
+
+static __forceinline QuadShadowCell* QuadShadowLookup(BYTE* curNode)
+{
+    DWORD slot = QuadShadowHashKey(curNode);
+    for (DWORD step = 0; step < QUAD_SHADOW_HASH_SIZE; ++step) {
+        WORD idx = g_f30Hash[slot];
+        if (idx == QUAD_SHADOW_EMPTY) return NULL;
+        if (g_f30Cells[idx].curNode == curNode) return &g_f30Cells[idx];
+        slot = (slot + 1u) & QUAD_SHADOW_HASH_MASK;
+    }
+    return NULL;
+}
+
+static bool QuadShadowHashInsert(BYTE* curNode, WORD cellIdx)
+{
+    DWORD slot = QuadShadowHashKey(curNode);
+    for (DWORD step = 0; step < QUAD_SHADOW_HASH_SIZE; ++step) {
+        if (g_f30Hash[slot] == QUAD_SHADOW_EMPTY) {
+            g_f30Hash[slot] = cellIdx;
+            return true;
+        }
+        slot = (slot + 1u) & QUAD_SHADOW_HASH_MASK;
+    }
+    return false;
+}
+
+static void QuadShadowEvictCell(QuadShadowCell* sc)
+{
+    BYTE* key = sc->curNode;
+    if (key != NULL) {
+        DWORD slot = QuadShadowHashKey(key);
+        for (DWORD step = 0; step < QUAD_SHADOW_HASH_SIZE; ++step) {
+            WORD idx = g_f30Hash[slot];
+            if (idx == QUAD_SHADOW_EMPTY) break;
+            if (g_f30Cells[idx].curNode == key) {
+                DWORD hole = slot;
+                DWORD cur  = (hole + 1u) & QUAD_SHADOW_HASH_MASK;
+                while (g_f30Hash[cur] != QUAD_SHADOW_EMPTY) {
+                    DWORD home = QuadShadowHashKey(g_f30Cells[g_f30Hash[cur]].curNode);
+                    if (((cur - home) & QUAD_SHADOW_HASH_MASK) >= ((cur - hole) & QUAD_SHADOW_HASH_MASK)) {
+                        g_f30Hash[hole] = g_f30Hash[cur];
+                        hole = cur;
+                    }
+                    cur = (cur + 1u) & QUAD_SHADOW_HASH_MASK;
+                }
+                g_f30Hash[hole] = QUAD_SHADOW_EMPTY;
+                break;
+            }
+            slot = (slot + 1u) & QUAD_SHADOW_HASH_MASK;
+        }
+    }
+    DWORD cellIdx = (DWORD)(sc - g_f30Cells);
+    sc->curNode   = NULL;
+    sc->headEntry = NULL;
+    sc->count     = 0;
+    sc->cap       = QUAD_SHADOW_INLINE_CAP;
+    sc->items     = sc->inlineBuf;
+    sc->nextFree  = g_f30FreeHead;
+    g_f30FreeHead = cellIdx;
+    if (g_f30LiveCells > 0) --g_f30LiveCells;
+    ++g_f30ShadowEvicts;
+}
+
+static bool QuadShadowGrowCell(QuadShadowCell* sc)
+{
+    // Never realloc while an outer query on this thread may hold an items pointer
+    if (g_f30QueryDepth > 0) return false;
+    if (sc->items == sc->inlineBuf && sc->overflowBuf != NULL && sc->overflowCap > sc->cap) {
+        memcpy(sc->overflowBuf, sc->inlineBuf, sc->count * sizeof(QuadShadowItem));
+        sc->items = sc->overflowBuf;
+        sc->cap   = sc->overflowCap;
+        return true;
+    }
+    DWORD newCap = (sc->cap < 32u) ? 32u : (sc->cap * 2u);
+    if (newCap <= sc->cap || newCap > 65536u) return false;
+    HANDLE hHeap = GetProcessHeap();
+    if (!hHeap) return false;
+    if (sc->overflowBuf == NULL) {
+        QuadShadowItem* tmp = (QuadShadowItem*)HeapAlloc(hHeap, 0, newCap * sizeof(QuadShadowItem));
+        if (!tmp) return false;
+        memcpy(tmp, sc->items, sc->count * sizeof(QuadShadowItem));
+        sc->overflowBuf = tmp;
+        sc->overflowCap = newCap;
+        sc->items       = tmp;
+        sc->cap         = newCap;
+        ++g_f30ShadowGrows;
+        return true;
+    }
+    QuadShadowItem* tmp = (QuadShadowItem*)HeapReAlloc(hHeap, 0, sc->overflowBuf, newCap * sizeof(QuadShadowItem));
+    if (!tmp) return false;
+    if (sc->items == sc->inlineBuf) {
+        memcpy(tmp, sc->inlineBuf, sc->count * sizeof(QuadShadowItem));
+    }
+    sc->overflowBuf = tmp;
+    sc->overflowCap = newCap;
+    sc->items       = tmp;
+    sc->cap         = newCap;
+    ++g_f30ShadowGrows;
+    return true;
+}
+
+// Pure bit-walk mirroring 0x00994C8B..0x00994CE2 WITHOUT decrementing subtree counts
+static __forceinline BYTE* QuadComputeCellNode(BYTE* self, BYTE* entry)
+{
+    DWORD lp1    = *(DWORD*)(entry + 0x20);
+    BYTE* node   = *(BYTE**)(self + 0x18 + (lp1 << 4));
+    int   diffB  = (int)(*(BYTE**)(self + 0x1C) - *(BYTE**)(self + 0x18)); // vector 0
+    DWORD stride = (DWORD)(diffB >> 3) >> 2;
+    DWORD mask   = *(DWORD*)(self + 0x180) >> 1;
+    while (stride != 0) {
+        if (*(DWORD*)(entry + 0x24) & mask) break;
+        DWORD q = ((*(DWORD*)(entry + 0x28) & mask) != 0 ? 1u : 0u)
+                | ((*(DWORD*)(entry + 0x2C) & mask) != 0 ? 2u : 0u);
+        node   = node + 8u + q * stride * 8u;
+        stride >>= 2;
+        mask   >>= 1;
+    }
+    return node;
+}
+
+static void __fastcall HookedQuadInsert(void* thisPtr, void* /*edx*/, BYTE* entry)
+{
+    g_origQuadInsert(thisPtr, entry);
+    if (!QuadShadowCheckOwnerThread()) return;
+
+    BYTE* linkSlot = *(BYTE**)(entry + 0x10);
+    BYTE* oldHead  = *(BYTE**)(entry + 0x14);
+    if (linkSlot == NULL || oldHead == NULL) return; // single-entry cell
+
+    BYTE* curNode = linkSlot - 4;
+    ++g_f30ShadowGen;
+
+    QuadShadowCell* sc = QuadShadowLookup(curNode);
+    if (sc != NULL) {
+        if (sc->count < 1u || sc->count > sc->cap ||
+            sc->headEntry != oldHead || sc->items[sc->count - 1u].entry != oldHead) {
+            QuadShadowEvictCell(sc);
+            return;
+        }
+        if (sc->count == sc->cap && !QuadShadowGrowCell(sc)) {
+            QuadShadowEvictCell(sc);
+            return;
+        }
+        sc->items[sc->count].entry = entry;
+        sc->items[sc->count].pdata = *(void**)(entry + 4);
+        sc->count++;
+        sc->headEntry = entry;
+        return;
+    }
+
+    if (*(BYTE**)(oldHead + 0x14) == NULL) {
+        if (g_f30FreeHead == QUAD_SHADOW_FREE_END) {
+            ++g_f30ShadowPoolFull;
+            return;
+        }
+        DWORD cellIdx = g_f30FreeHead;
+        QuadShadowCell* nc = &g_f30Cells[cellIdx];
+        g_f30FreeHead = nc->nextFree;
+        nc->nextFree  = QUAD_SHADOW_FREE_END;
+        nc->curNode   = curNode;
+        nc->headEntry = entry;
+        nc->items     = nc->inlineBuf;
+        nc->cap       = QUAD_SHADOW_INLINE_CAP;
+        nc->count     = 2u;
+        nc->items[0].entry = oldHead;
+        nc->items[0].pdata = *(void**)(oldHead + 4);
+        nc->items[1].entry = entry;
+        nc->items[1].pdata = *(void**)(entry + 4);
+        if (!QuadShadowHashInsert(curNode, (WORD)cellIdx)) {
+            nc->curNode   = NULL;
+            nc->headEntry = NULL;
+            nc->count     = 0;
+            nc->nextFree  = g_f30FreeHead;
+            g_f30FreeHead = cellIdx;
+            return;
+        }
+        ++g_f30LiveCells;
+    } else if (g_f30FreeHead != QUAD_SHADOW_FREE_END) {
+        // Lazy-populate pre-existing multi-entry cell (e.g. map props loaded before re-arm)
+        BYTE* walk[QUAD_SHADOW_INLINE_CAP];
+        DWORD n = 0;
+        BYTE* cur = entry;
+        while (cur != NULL && n < QUAD_SHADOW_INLINE_CAP) {
+            walk[n++] = cur;
+            cur = *(BYTE**)(cur + 0x14);
+        }
+        if (cur == NULL && n >= 2u) {
+            DWORD cellIdx = g_f30FreeHead;
+            QuadShadowCell* nc = &g_f30Cells[cellIdx];
+            g_f30FreeHead = nc->nextFree;
+            nc->nextFree  = QUAD_SHADOW_FREE_END;
+            nc->curNode   = curNode;
+            nc->headEntry = entry;
+            nc->items     = nc->inlineBuf;
+            nc->cap       = QUAD_SHADOW_INLINE_CAP;
+            nc->count     = n;
+            for (DWORD k = 0; k < n; ++k) {
+                BYTE* e = walk[n - 1u - k];
+                nc->items[k].entry = e;
+                nc->items[k].pdata = *(void**)(e + 4);
+            }
+            if (!QuadShadowHashInsert(curNode, (WORD)cellIdx)) {
+                nc->curNode   = NULL;
+                nc->headEntry = NULL;
+                nc->count     = 0;
+                nc->nextFree  = g_f30FreeHead;
+                g_f30FreeHead = cellIdx;
+                return;
+            }
+            ++g_f30LiveCells;
+        }
+    }
+}
+
+static void __fastcall HookedQuadRemove(void* thisPtr, void* /*edx*/, BYTE* entry)
+{
+    bool  track       = QuadShadowCheckOwnerThread();
+    BYTE* curNode     = NULL;
+    bool  badPreState = false;
+    if (track && g_f30LiveCells > 0) {
+        if (entry != NULL) {
+            BYTE* linkSlot = *(BYTE**)(entry + 0x10);
+            if (linkSlot != NULL && *(BYTE**)linkSlot == entry) {
+                curNode = QuadComputeCellNode((BYTE*)thisPtr, entry);
+            } else {
+                badPreState = true;
+            }
+        } else {
+            badPreState = true;
+        }
+    }
+
+    g_origQuadRemove(thisPtr, entry);
+
+    if (!track || g_f30ShadowDisabled || g_f30ShadowDirty) return;
+    if (badPreState) {
+        QuadShadowFlushAll();
+        return;
+    }
+    if (curNode != NULL) {
+        QuadShadowCell* sc = QuadShadowLookup(curNode);
+        if (sc != NULL) {
+            ++g_f30ShadowGen;
+            int found = -1;
+            for (int i = (int)sc->count - 1; i >= 0; --i) {
+                if (sc->items[i].entry == entry) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found < 0) {
+                QuadShadowFlushAll();
+                return;
+            }
+            if ((DWORD)found < sc->count - 1u) {
+                memmove(&sc->items[found], &sc->items[found + 1],
+                        (sc->count - 1u - (DWORD)found) * sizeof(QuadShadowItem));
+            }
+            sc->count--;
+            sc->headEntry = *(BYTE**)(curNode + 4);
+            if (sc->count <= 1u || sc->headEntry == NULL || sc->items[sc->count - 1u].entry != sc->headEntry) {
+                QuadShadowEvictCell(sc);
+            }
+        }
+    }
+}
+
+static void __fastcall HookedQuadClear(void* thisPtr, void* /*edx*/)
+{
+    g_origQuadClear(thisPtr);
+    if (!QuadShadowCheckOwnerThread()) return;
+    QuadShadowFlushAll();
+}
+
+static void LogQuadtreeQueryOptStats()
+{
+    if (!g_cfgQuadtreeQueryOpt || !g_f30ShadowEnabled) return;
+    unsigned __int64 sh = g_f30ShadowHits;
+    unsigned __int64 sm = g_f30ShadowMisses;
+    if (sh + sm > 0) {
+        Log("QuadtreeQueryOpt: shadowHits=%llu shadowMisses=%llu genBreaks=%llu evicts=%llu flushes=%llu grows=%llu poolFull=%llu liveCells=%lu rearms=%lu dirty=%ld disabled=%ld nonOwner=%ld",
+            sh, sm, g_f30ShadowGenBreaks, g_f30ShadowEvicts, g_f30ShadowFlushes,
+            g_f30ShadowGrows, g_f30ShadowPoolFull, (unsigned long)g_f30LiveCells,
+            (unsigned long)g_f30RearmCount, (long)g_f30ShadowDirty,
+            (long)g_f30ShadowDisabled, (long)g_f30NonOwnerCalls);
+    }
+}
 
 static __forceinline void* QuadPdataGetObj(void* pdata, bool devirtGetObj)
 {
@@ -5188,8 +5647,24 @@ static void QuadtreeQueryImpl(
     void* const        filter       = q->filter;
     const bool         inlineAppend = g_f30InlineResultsAppend;
     const bool         devirtGetObj = g_f30DevirtPdataGetObj;
+    bool useShadow = false;
+    if (g_f30ShadowEnabled && !g_f30ShadowDisabled) {
+        DWORD tid = __readfsdword(0x24);
+        LONG owner = g_f30OwnerTid;
+        if (owner == 0) {
+            LONG prev = InterlockedCompareExchange(&g_f30OwnerTid, (LONG)tid, 0);
+            owner = (prev == 0) ? (LONG)tid : prev;
+        }
+        if (owner == (LONG)tid) {
+            if (g_f30ShadowDirty && g_f30QueryDepth == 0) {
+                QuadShadowTryRearmOnOwner();
+            }
+            useShadow = (!g_f30ShadowDirty && !g_f30ShadowDisabled);
+        }
+    }
+    QuadQueryDepthGuard depthGuard(useShadow);
 
-    const int mode = (center == NULL) ? 2 : ((distFn == p5->quadDefaultDistFnVA) ? 0 : 1);
+    const int mode = (center == NULL) ? 2 : ((g_f30DevirtMode0 && distFn == p5->quadDefaultDistFnVA) ? 0 : 1);
 
     float aabbMinX = 0.0f, aabbMinY = 0.0f, aabbMaxX = 0.0f, aabbMaxY = 0.0f;
     float aabbCx = 0.0f, aabbCy = 0.0f;
@@ -5237,6 +5712,68 @@ static void QuadtreeQueryImpl(
                         }
                     }
                 } else {
+                    if (useShadow && !g_f30ShadowDisabled && !g_f30ShadowDirty) {
+                        QuadShadowCell* sc = QuadShadowLookup(curNode);
+                        if (sc != NULL && sc->curNode == curNode && sc->headEntry == entry &&
+                            sc->count >= 2u && sc->count <= sc->cap &&
+                            sc->items[sc->count - 1u].entry == entry) {
+                            ++g_f30ShadowHits;
+                            const DWORD gen = g_f30ShadowGen;
+                            const QuadShadowItem* const items = sc->items;
+                            const int n = (int)sc->count;
+                            for (int j = n - 1; j >= 0 && j >= n - 6; --j) {
+                                BYTE* pd = (BYTE*)items[j].pdata;
+                                if (pd != NULL) {
+                                    _mm_prefetch((const char*)pd, _MM_HINT_T0);
+                                    _mm_prefetch((const char*)(pd + 4), _MM_HINT_T0);
+                                }
+                            }
+                            for (int j = n - 1; j >= 0 && j >= n - 3; --j) {
+                                BYTE* pd = (BYTE*)items[j].pdata;
+                                if (pd != NULL) {
+                                    const float* posHint = *(const float**)(pd + 4);
+                                    if (posHint != NULL) _mm_prefetch((const char*)posHint, _MM_HINT_T0);
+                                }
+                            }
+                            BYTE* liveResume = NULL;
+                            for (int i = n - 1; i >= 0; --i) {
+                                if (i >= 6) {
+                                    BYTE* pfPd = (BYTE*)items[i - 6].pdata;
+                                    if (pfPd != NULL) {
+                                        _mm_prefetch((const char*)pfPd, _MM_HINT_T0);
+                                        _mm_prefetch((const char*)(pfPd + 4), _MM_HINT_T0);
+                                    }
+                                }
+                                if (i >= 3) {
+                                    BYTE* pfPosPd = (BYTE*)items[i - 3].pdata;
+                                    if (pfPosPd != NULL) {
+                                        const float* posHint = *(const float**)(pfPosPd + 4);
+                                        if (posHint != NULL) _mm_prefetch((const char*)posHint, _MM_HINT_T0);
+                                    }
+                                }
+                                BYTE* curEntry = items[i].entry;
+                                void* pdata    = items[i].pdata;
+                                const float* pos = *(const float**)((const BYTE*)pdata + 4);
+                                float dist32;
+                                if (QuadMode0DistCheck(pos, center, maxDistSq, &dist32)) {
+                                    void* obj = QuadPdataGetObj(pdata, devirtGetObj);
+                                    if (obj != NULL) {
+                                        if (filter == NULL || ((FilterChainPassFn)0x00994280)(filter, obj)) {
+                                            QuadResultsAppend(results, obj, dist32, inlineAppend);
+                                        }
+                                    }
+                                    if (g_f30ShadowGen != gen || g_f30ShadowDisabled || g_f30ShadowDirty) {
+                                        liveResume = *(BYTE**)(curEntry + 0x14);
+                                        ++g_f30ShadowGenBreaks;
+                                        break;
+                                    }
+                                }
+                            }
+                            entry = liveResume;
+                        } else {
+                            ++g_f30ShadowMisses;
+                        }
+                    }
                     while (entry != NULL) {
                         BYTE* batchEntry[16];
                         int n = 0;
@@ -5291,6 +5828,53 @@ static void QuadtreeQueryImpl(
                         }
                     }
                 } else {
+                    if (useShadow && !g_f30ShadowDisabled && !g_f30ShadowDirty) {
+                        QuadShadowCell* sc = QuadShadowLookup(curNode);
+                        if (sc != NULL && sc->curNode == curNode && sc->headEntry == entry &&
+                            sc->count >= 2u && sc->count <= sc->cap &&
+                            sc->items[sc->count - 1u].entry == entry) {
+                            ++g_f30ShadowHits;
+                            const DWORD gen = g_f30ShadowGen;
+                            const QuadShadowItem* const items = sc->items;
+                            const int n = (int)sc->count;
+                            for (int j = n - 1; j >= 0 && j >= n - 6; --j) {
+                                BYTE* pd = (BYTE*)items[j].pdata;
+                                if (pd != NULL) {
+                                    _mm_prefetch((const char*)pd, _MM_HINT_T0);
+                                    _mm_prefetch((const char*)(pd + 4), _MM_HINT_T0);
+                                }
+                            }
+                            BYTE* liveResume = NULL;
+                            for (int i = n - 1; i >= 0; --i) {
+                                if (i >= 6) {
+                                    BYTE* pfPd = (BYTE*)items[i - 6].pdata;
+                                    if (pfPd != NULL) {
+                                        _mm_prefetch((const char*)pfPd, _MM_HINT_T0);
+                                        _mm_prefetch((const char*)(pfPd + 4), _MM_HINT_T0);
+                                    }
+                                }
+                                BYTE* curEntry = items[i].entry;
+                                void* pdata    = items[i].pdata;
+                                float dist32;
+                                if (QuadMode1DistCheck(distFn, center, pdata, radius, maxDistSq, &dist32)) {
+                                    void* obj = QuadPdataGetObj(pdata, devirtGetObj);
+                                    if (obj != NULL) {
+                                        if (filter == NULL || ((FilterChainPassFn)0x00994280)(filter, obj)) {
+                                            QuadResultsAppend(results, obj, dist32, inlineAppend);
+                                        }
+                                    }
+                                }
+                                if (g_f30ShadowGen != gen || g_f30ShadowDisabled || g_f30ShadowDirty) {
+                                    liveResume = *(BYTE**)(curEntry + 0x14);
+                                    ++g_f30ShadowGenBreaks;
+                                    break;
+                                }
+                            }
+                            entry = liveResume;
+                        } else {
+                            ++g_f30ShadowMisses;
+                        }
+                    }
                     while (entry != NULL) {
                         int n = 0;
                         BYTE* cur = entry;
@@ -5342,6 +5926,76 @@ static void QuadtreeQueryImpl(
                         }
                     }
                 } else {
+                    if (useShadow && !g_f30ShadowDisabled && !g_f30ShadowDirty) {
+                        QuadShadowCell* sc = QuadShadowLookup(curNode);
+                        if (sc != NULL && sc->curNode == curNode && sc->headEntry == entry &&
+                            sc->count >= 2u && sc->count <= sc->cap &&
+                            sc->items[sc->count - 1u].entry == entry) {
+                            ++g_f30ShadowHits;
+                            const DWORD gen = g_f30ShadowGen;
+                            const QuadShadowItem* const items = sc->items;
+                            const int n = (int)sc->count;
+                            for (int j = n - 1; j >= 0 && j >= n - 6; --j) {
+                                BYTE* pd = (BYTE*)items[j].pdata;
+                                if (pd != NULL) {
+                                    _mm_prefetch((const char*)pd, _MM_HINT_T0);
+                                    _mm_prefetch((const char*)(pd + 4), _MM_HINT_T0);
+                                }
+                            }
+                            for (int j = n - 1; j >= 0 && j >= n - 3; --j) {
+                                BYTE* pd = (BYTE*)items[j].pdata;
+                                if (pd != NULL) {
+                                    const float* posHint = *(const float**)(pd + 4);
+                                    if (posHint != NULL) _mm_prefetch((const char*)posHint, _MM_HINT_T0);
+                                }
+                            }
+                            BYTE* liveResume = NULL;
+                            for (int i = n - 1; i >= 0; --i) {
+                                if (i >= 6) {
+                                    BYTE* pfPd = (BYTE*)items[i - 6].pdata;
+                                    if (pfPd != NULL) {
+                                        _mm_prefetch((const char*)pfPd, _MM_HINT_T0);
+                                        _mm_prefetch((const char*)(pfPd + 4), _MM_HINT_T0);
+                                    }
+                                }
+                                if (i >= 3) {
+                                    BYTE* pfPosPd = (BYTE*)items[i - 3].pdata;
+                                    if (pfPosPd != NULL) {
+                                        const float* posHint = *(const float**)(pfPosPd + 4);
+                                        if (posHint != NULL) _mm_prefetch((const char*)posHint, _MM_HINT_T0);
+                                    }
+                                }
+                                BYTE* curEntry = items[i].entry;
+                                void* pdata    = items[i].pdata;
+                                const float* pos = *(const float**)((const BYTE*)pdata + 4);
+                                __m128 vPx = _mm_load_ss(&pos[0]);
+                                if (!_mm_comigt_ss(_mm_load_ss(&aabbMinX), vPx) &&
+                                    !_mm_comigt_ss(vPx, _mm_load_ss(&aabbMaxX))) {
+                                    __m128 vPy = _mm_load_ss(&pos[1]);
+                                    if (!_mm_comigt_ss(_mm_load_ss(&aabbMinY), vPy) &&
+                                        !_mm_comigt_ss(vPy, _mm_load_ss(&aabbMaxY))) {
+                                        __m128 vDx = _mm_sub_ss(vPx, _mm_load_ss(&aabbCx));
+                                        __m128 vDy = _mm_sub_ss(vPy, _mm_load_ss(&aabbCy));
+                                        float dist32 = _mm_cvtss_f32(_mm_add_ss(_mm_mul_ss(vDx, vDx), _mm_mul_ss(vDy, vDy)));
+                                        void* obj = QuadPdataGetObj(pdata, devirtGetObj);
+                                        if (obj != NULL) {
+                                            if (filter == NULL || ((FilterChainPassFn)0x00994280)(filter, obj)) {
+                                                QuadResultsAppend(results, obj, dist32, inlineAppend);
+                                            }
+                                        }
+                                        if (g_f30ShadowGen != gen || g_f30ShadowDisabled || g_f30ShadowDirty) {
+                                            liveResume = *(BYTE**)(curEntry + 0x14);
+                                            ++g_f30ShadowGenBreaks;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            entry = liveResume;
+                        } else {
+                            ++g_f30ShadowMisses;
+                        }
+                    }
                     while (entry != NULL) {
                         BYTE* batchEntry[16];
                         int n = 0;
@@ -5478,6 +6132,12 @@ static void InstallQuadtreeQueryOpt(BYTE* exe)
     BYTE* pFn     = exe + p5->quadtreeQueryRva;
     BYTE* pAppend = exe + p5->quadResultsAppendRva; // 104 bytes
     BYTE* pGetObj = exe + p5->quadPdataGetObjRva;   // 4 bytes: lea eax,[ecx-0x6C]; ret
+    BYTE* pDist2D = (p5->quadDefaultDistFnVA != 0) ? (BYTE*)(uintptr_t)p5->quadDefaultDistFnVA : NULL;
+    // Retail-verified mutator hooks for v3 flat shadow array (Steam gracefully stays on v2 until RVAs verified)
+    const bool isRetail = (g_addr == &kRetailAddrs && g_peStamp == kRetailAddrs.timeDateStamp);
+    BYTE* pInsert = isRetail ? (exe + 0x594BB0) : NULL; // 0x00994BB0 (184 bytes: InsertIntoQuadtree)
+    BYTE* pRemove = isRetail ? (exe + 0x594C70) : NULL; // 0x00994C70 (122 bytes: RemoveFromQuadtree)
+    BYTE* pClear  = isRetail ? (exe + 0x594CF0) : NULL; // 0x00994CF0 (219 bytes: ClearQuadtree)
     static const BYTE expPrologue[20] = {
         0x51, 0x53, 0x8B, 0x5C, 0x24, 0x10, 0x55, 0x8B, 0x6C, 0x24,
         0x34, 0x56, 0x8B, 0x74, 0x24, 0x3C, 0x57, 0x8B, 0x7C, 0x24
@@ -5494,6 +6154,63 @@ static void InstallQuadtreeQueryOpt(BYTE* exe)
         0x10, 0x5E, 0x83, 0xC4, 0x08, 0xC2, 0x08, 0x00
     };
     static const BYTE expPdataGetObj4[4] = { 0x8D, 0x41, 0x94, 0xC3 };
+    static const BYTE expDist2D30[30] = {
+        0x8B, 0x44, 0x24, 0x08, 0x8B, 0x40, 0x04, 0x8B, 0x4C, 0x24, 0x04, 0xD9,
+        0x00, 0xD8, 0x21, 0xD9, 0x40, 0x04, 0xD8, 0x61, 0x04, 0xDC, 0xC8, 0xD9,
+        0xC1, 0xDE, 0xCA, 0xDE, 0xC1, 0xC3
+    };
+    static const BYTE expInsert184[184] = {
+        0x53, 0x55, 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x14, 0x8D, 0x47, 0x24, 0x50,
+        0x8B, 0xD9, 0x8D, 0x6F, 0x2C, 0x55, 0x8D, 0x4F, 0x28, 0x51, 0x57, 0x8B,
+        0xCB, 0xE8, 0x52, 0xFE, 0xFF, 0xFF, 0x8B, 0x4F, 0x04, 0x8B, 0x01, 0x8B,
+        0x50, 0x18, 0xFF, 0xD2, 0x83, 0xF8, 0xFF, 0x89, 0x44, 0x24, 0x14, 0x7C,
+        0x05, 0x83, 0xF8, 0x15, 0x7C, 0x07, 0x83, 0xC8, 0xFF, 0x89, 0x44, 0x24,
+        0x14, 0x8B, 0xB3, 0x80, 0x01, 0x00, 0x00, 0x8B, 0xC8, 0xC1, 0xE1, 0x04,
+        0x8B, 0x54, 0x19, 0x28, 0x8B, 0x4B, 0x1C, 0x2B, 0x4B, 0x18, 0xD1, 0xEE,
+        0xC1, 0xF9, 0x03, 0xC1, 0xE9, 0x02, 0x74, 0x39, 0x8D, 0x64, 0x24, 0x00,
+        0x85, 0x77, 0x24, 0x75, 0x30, 0x83, 0x02, 0x01, 0x8B, 0x47, 0x28, 0x8B,
+        0x5D, 0x00, 0x23, 0xC6, 0xF7, 0xD8, 0x1B, 0xC0, 0x23, 0xDE, 0xF7, 0xD8,
+        0xF7, 0xDB, 0x1B, 0xDB, 0x83, 0xE3, 0x02, 0x03, 0xC3, 0x0F, 0xAF, 0xC1,
+        0xC1, 0xE9, 0x02, 0xD1, 0xEE, 0x85, 0xC9, 0x8D, 0x54, 0xC2, 0x08, 0x8B,
+        0x44, 0x24, 0x14, 0x75, 0xCB, 0x83, 0xC2, 0x04, 0x89, 0x57, 0x10, 0x8B,
+        0x0A, 0x85, 0xC9, 0x8D, 0x77, 0x14, 0x89, 0x0E, 0x74, 0x03, 0x89, 0x71,
+        0x10, 0x89, 0x3A, 0x83, 0xC0, 0x01, 0x89, 0x47, 0x20, 0x5F, 0x5E, 0x5D,
+        0x5B, 0xC2, 0x04, 0x00
+    };
+    static const BYTE expRemove122[122] = {
+        0x56, 0x8B, 0x74, 0x24, 0x08, 0x8B, 0x46, 0x14, 0x85, 0xC0, 0x57, 0x74,
+        0x06, 0x8B, 0x56, 0x10, 0x89, 0x50, 0x10, 0x8B, 0x46, 0x10, 0x8B, 0x56,
+        0x14, 0x89, 0x10, 0x8B, 0x46, 0x20, 0xC1, 0xE0, 0x04, 0xC7, 0x46, 0x10,
+        0x00, 0x00, 0x00, 0x00, 0x8B, 0x7C, 0x08, 0x18, 0x8B, 0x41, 0x1C, 0x2B,
+        0x41, 0x18, 0x8B, 0x91, 0x80, 0x01, 0x00, 0x00, 0xC1, 0xF8, 0x03, 0xD1,
+        0xEA, 0xC1, 0xE8, 0x02, 0x74, 0x33, 0x53, 0x85, 0x56, 0x24, 0x75, 0x2C,
+        0x83, 0x07, 0xFF, 0x8B, 0x4E, 0x2C, 0x8B, 0x5E, 0x28, 0x23, 0xCA, 0xF7,
+        0xD9, 0x1B, 0xC9, 0x23, 0xDA, 0x83, 0xE1, 0x02, 0xF7, 0xDB, 0x1B, 0xDB,
+        0xF7, 0xDB, 0x03, 0xCB, 0x0F, 0xAF, 0xC8, 0xC1, 0xE8, 0x02, 0xD1, 0xEA,
+        0x85, 0xC0, 0x8D, 0x7C, 0xCF, 0x08, 0x75, 0xCF, 0x5B, 0x5F, 0x5E, 0xC2,
+        0x04, 0x00
+    };
+    static const BYTE expClear219[219] = {
+        0x83, 0xEC, 0x08, 0x55, 0x8B, 0xE9, 0x8B, 0x85, 0x78, 0x01, 0x00, 0x00,
+        0x33, 0xC9, 0x3B, 0xC1, 0x74, 0x0F, 0x8B, 0x50, 0x10, 0x89, 0x0A, 0x89,
+        0x48, 0x10, 0x8B, 0x40, 0x0C, 0x3B, 0xC1, 0x75, 0xF1, 0x8B, 0x4D, 0x1C,
+        0x2B, 0x4D, 0x18, 0x8D, 0x45, 0x18, 0xF7, 0xC1, 0xF8, 0xFF, 0xFF, 0xFF,
+        0x0F, 0x84, 0xA0, 0x00, 0x00, 0x00, 0x53, 0x56, 0x89, 0x44, 0x24, 0x0C,
+        0xC7, 0x44, 0x24, 0x10, 0x15, 0x00, 0x00, 0x00, 0x57, 0x8B, 0x45, 0x1C,
+        0x2B, 0x45, 0x18, 0x8B, 0x54, 0x24, 0x10, 0x8B, 0x12, 0xC1, 0xF8, 0x03,
+        0xC1, 0xE8, 0x02, 0x83, 0x3A, 0x00, 0x74, 0x2A, 0xC7, 0x02, 0x00, 0x00,
+        0x00, 0x00, 0x8B, 0xF0, 0x83, 0xC2, 0x08, 0xC1, 0xEE, 0x02, 0x8D, 0x1C,
+        0xC5, 0x00, 0x00, 0x00, 0x00, 0xBF, 0x04, 0x00, 0x00, 0x00, 0x56, 0x52,
+        0x8B, 0xCD, 0xE8, 0x81, 0xF5, 0xFF, 0xFF, 0x03, 0xD3, 0x83, 0xEF, 0x01,
+        0x75, 0xF0, 0x83, 0x44, 0x24, 0x10, 0x10, 0x83, 0x6C, 0x24, 0x14, 0x01,
+        0x75, 0xB3, 0x8B, 0x45, 0x1C, 0x2B, 0x45, 0x18, 0x8B, 0x95, 0x68, 0x01,
+        0x00, 0x00, 0xC1, 0xF8, 0x03, 0xC1, 0xE8, 0x02, 0x83, 0x3A, 0x00, 0x74,
+        0x2A, 0xC7, 0x02, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xF0, 0x83, 0xC2, 0x08,
+        0xC1, 0xEE, 0x02, 0x8D, 0x1C, 0xC5, 0x00, 0x00, 0x00, 0x00, 0xBF, 0x04,
+        0x00, 0x00, 0x00, 0x56, 0x52, 0x8B, 0xCD, 0xE8, 0x34, 0xF5, 0xFF, 0xFF,
+        0x03, 0xD3, 0x83, 0xEF, 0x01, 0x75, 0xF0, 0x5F, 0x5E, 0x5B, 0x5D, 0x83,
+        0xC4, 0x08, 0xC3
+    };
 
     if (!RangeReadable((DWORD)(uintptr_t)pFn, 0x260) || memcmp(pFn, expPrologue, sizeof(expPrologue)) != 0) {
         Log("Feature30 SKIP: QuadtreeQueryOpt signature mismatch @ %p", pFn);
@@ -5501,6 +6218,7 @@ static void InstallQuadtreeQueryOpt(BYTE* exe)
     }
     g_f30PdataGetObjFn       = (void*)pGetObj;
     g_f30ResultsAppendFn     = (void*)pAppend;
+    QuadShadowInit();
     // Verify vector-growth call target at +56 (exact on Retail; executable page on Steam if unpinned)
     g_f30InlineResultsAppend = RangeReadable((DWORD)(uintptr_t)pAppend, sizeof(expResultsAppend104)) &&
                                memcmp(pAppend, expResultsAppend104, 56) == 0 &&
@@ -5508,15 +6226,44 @@ static void InstallQuadtreeQueryOpt(BYTE* exe)
                                memcmp(pAppend + 61, expResultsAppend104 + 61, sizeof(expResultsAppend104) - 61) == 0;
     g_f30DevirtPdataGetObj   = RangeReadable((DWORD)(uintptr_t)pGetObj, sizeof(expPdataGetObj4)) &&
                                memcmp(pGetObj, expPdataGetObj4, sizeof(expPdataGetObj4)) == 0;
+    g_f30DevirtMode0         = (pDist2D != NULL) &&
+                               RangeReadable((DWORD)(uintptr_t)pDist2D, sizeof(expDist2D30)) &&
+                               memcmp(pDist2D, expDist2D30, sizeof(expDist2D30)) == 0;
 
-    if (InstallRawJmp(pFn, (void*)&QuadtreeQueryDetour, 6)) {
-        Log("Feature30 installed: QuadtreeQueryOpt v2 (batched-16 live-link + devirt=%d + inlineAppend=%d) @ %p",
-            g_f30DevirtPdataGetObj ? 1 : 0, g_f30InlineResultsAppend ? 1 : 0, pFn);
-    } else {
+    if (!InstallRawJmp(pFn, (void*)&QuadtreeQueryDetour, 6)) {
         g_f30InlineResultsAppend = false;
         g_f30DevirtPdataGetObj   = false;
+        g_f30DevirtMode0         = false;
         Log("Feature30 FAILED: QuadtreeQueryOpt @ %p", pFn);
+        return;
     }
+
+    if (pInsert && pRemove && pClear) {
+        bool sigOk = RangeReadable((DWORD)(uintptr_t)pInsert, sizeof(expInsert184)) &&
+                     memcmp(pInsert, expInsert184, sizeof(expInsert184)) == 0 &&
+                     RangeReadable((DWORD)(uintptr_t)pRemove, sizeof(expRemove122)) &&
+                     memcmp(pRemove, expRemove122, sizeof(expRemove122)) == 0 &&
+                     RangeReadable((DWORD)(uintptr_t)pClear, sizeof(expClear219)) &&
+                     memcmp(pClear, expClear219, sizeof(expClear219)) == 0;
+        if (sigOk) {
+            bool okIns = InstallInlineHook(pInsert, (void*)&HookedQuadInsert, 8, (void**)&g_origQuadInsert);
+            bool okRem = okIns && InstallInlineHook(pRemove, (void*)&HookedQuadRemove, 5, (void**)&g_origQuadRemove);
+            bool okClr = okRem && InstallInlineHook(pClear, (void*)&HookedQuadClear, 6, (void**)&g_origQuadClear);
+            if (okIns && okRem && okClr) {
+                InterlockedExchange(&g_f30ShadowEnabled, 1);
+                Log("Feature30 installed: QuadtreeQueryOpt v3 (shadowArray=%d mode0=%d devirt=%d inlineAppend=%d) @ %p/%p/%p/%p",
+                    1, g_f30DevirtMode0 ? 1 : 0, g_f30DevirtPdataGetObj ? 1 : 0,
+                    g_f30InlineResultsAppend ? 1 : 0, pFn, pInsert, pRemove, pClear);
+                return;
+            }
+            Log("Feature30 WARN: QuadtreeQueryOpt v3 shadow hook failed (ins=%d rem=%d clr=%d), degrading to v2",
+                okIns ? 1 : 0, okRem ? 1 : 0, okClr ? 1 : 0);
+        } else {
+            Log("Feature30 WARN: QuadtreeQueryOpt v3 mutator signature mismatch, degrading to v2");
+        }
+    }
+    Log("Feature30 installed: QuadtreeQueryOpt v2 (batched-16 live-link + mode0=%d + devirt=%d + inlineAppend=%d) @ %p",
+        g_f30DevirtMode0 ? 1 : 0, g_f30DevirtPdataGetObj ? 1 : 0, g_f30InlineResultsAppend ? 1 : 0, pFn);
 }
 
 // ---------------------------------------------------------------------------

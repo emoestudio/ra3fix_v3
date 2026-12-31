@@ -1,0 +1,39 @@
+# Step 2J Design (Rev 2): Feature30 QuadtreeQueryOpt v3 (100% Order-Preserving Flat Cell Shadow Array)
+
+## 1. Background & Profile Motivation
+In `tools/bench_results/v46_step2i_20m/profile.txt`, the #1 remaining hotspot is `QuadtreeQueryImpl` (~14.3% active CPU), of which **11.8% active** is Stage 1 serial pointer-chasing of scattered 48B `entry` linked-list nodes (`*(BYTE**)(cur + 0x14)`).
+In `d3d9proxy.cpp`, `Feature30` (`QuadtreeQueryOpt v2`) hooks `0x00996AD0` (Retail `0x4A53BB67` only; Steam `0x50185C01` falls back to stock `0x00996AD0`) and uses a batched-16 prefetch + live-link traversal. Second read-only query `0x00996D30` remains unhooked and unaffected.
+
+## 2. Verified Target Functions in `D:\Games\Red Alert 3\Data\ra3_1.12.game`
+- **`InsertIntoQuadtree`** (`0x00994BB0..0x00994C67`, 184B, `__thiscall`, `ret 4`, 4 callers). Always head-inserts `entry` into `*(BYTE**)(curNode + 4)` and sets `*(BYTE**)(entry + 0x10) = curNode + 4` (`linkSlot`) and `*(BYTE**)(entry + 0x14) = oldHead`. Stolen prologue: **8 bytes** (`53 55 56 57 8B 7C 24 14`, zero relative branches).
+- **`RemoveFromQuadtree`** (`0x00994C70..0x00994CE9`, 122B, `__thiscall`, `ret 4`, 2 callers). Unlinks via `linkSlot` (`+0x10`), clears `[entry+0x10]=0` (leaves `+0x14` stale), walks down `[this+0x18 + (layerPlus1<<4)]` using vector 0 stride `([this+0x1C]-[this+0x18])>>3>>2` and `sizeMask/x/y`, decrementing subtree counts and ending at `edi == curNode`. Stolen prologue: **5 bytes** (`56 8B 74 24 08`, zero relative branches).
+- **`ClearQuadtree`** (`0x00994CF0..0x00994DCA`, 219B, `__thiscall`, `ret`, 3 callers: SetBounds, dtor, Resize). Zeroes all `*linkSlot` and `entry+0x10`, and zeroes subtree counts via pure `0x009942F0`. Stolen prologue: **6 bytes** (`83 EC 08 55 8B E9`, zero relative branches).
+- **`Dist2DSq`** (`0x00994690`, 30B x87 80-bit distance). Full 30B body verified at install before enabling Mode 0 devirt (`g_f30DevirtMode0`).
+- **Install Gate**: Initialize shadow structures first (`g_f30ShadowEnabled = 0`, `g_f30ShadowDisabled = 0`, `g_f30Hash` filled `0xFFFF`, freelist `0..4095`). Install single `QuadtreeQueryDetour` (`0x00996AD0`) first. Verify full bodies of Insert (184B), Remove (122B), Clear (219B) under `RangeReadable`; only if all 3 match AND all 3 `InstallInlineHook` succeed, publish `InterlockedExchange(&g_f30ShadowEnabled, 1)`. Any partial failure keeps `g_f30ShadowEnabled == 0` so installed hooks strictly pass-through to orig and query degrades to Step 2I (`v2`).
+
+## 3. Shadow Data Structure (Multi-Entry Cells `count >= 2` Only)
+- Single-entry cells (`*(BYTE**)(entry + 0x14) == NULL`) are NOT tracked in the shadow table.
+- `struct QuadShadowItem { BYTE* entry; void* pdata; };` (8B). `pdata` (`*(void**)(entry+4)`) is set once in `EntryCtor` (`0x00994210`) and never mutated.
+- `struct QuadShadowCell`: `curNode`, `headEntry`, `count`, `cap`, `items`, `overflowBuf`, `overflowCap`, `nextFree` (sentinel `0xFFFFFFFFu`), `QuadShadowItem inlineBuf[16]` (128B).
+- Static pool of `4096` cells (`QUAD_SHADOW_MAX_CELLS = 4096`), `g_f30LiveCells` incremented on alloc, decremented on evict, zeroed on reset.
+- Open-addressed hash table `g_f30Hash[16384]` (**32 KB** BSS, `uint16_t`, `0xFFFF` empty) using multiplicative pointer hash `( ((uintptr_t)node >> 3) * 0x9E3779B1u >> 18 ) & 0x3FFF`, linear probing, and modulo-16384 Knuth backward-shift deletion (delete hash entry BEFORE clearing `sc->curNode`).
+- **Overflow growth & UAF safety**: Track `g_f30QueryDepth` on owner thread. If `g_f30QueryDepth > 0` during a hypothetical re-entrant growth, evict `sc` instead of reallocating (`gen` bump forces outer query to live-link). Otherwise, promote `inlineBuf` -> `overflowBuf` by reusing existing `overflowBuf` if `overflowCap > cap` or `HeapAlloc(GetProcessHeap(), ...)` + `memcpy(tmp, sc->items, sc->count * sizeof(QuadShadowItem))`, and grow existing `overflowBuf` via `HeapReAlloc(GetProcessHeap(), ...)` into a temp pointer (evicting `sc` without clobbering `overflowBuf` on OOM). Never `HeapFree` during gameplay.
+
+## 4. Hook ABI, Pure Bit-Walk & Self-Healing
+- Hooks use project convention `__fastcall(void* thisPtr, void* /*edx*/, ...)` with `__thiscall` `g_origQuad*` pointers.
+- `volatile LONG g_f30ShadowEnabled`, `volatile LONG g_f30ShadowDisabled`, `volatile LONG g_f30OwnerTid`, `volatile DWORD g_f30ShadowGen` (ensures compiler reloads `gen` across inline asm / callbacks).
+- `QuadShadowCheckOwnerThread()`: checks `g_f30ShadowEnabled && !g_f30ShadowDisabled`, latches `g_f30OwnerTid` via `InterlockedCompareExchange` on first mutation using `__readfsdword(0x24)`; on mismatch sets `InterlockedExchange(&g_f30ShadowDisabled, 1)` + `InterlockedIncrement(&g_f30ShadowGen)` + one-time `Log(...)`.
+- **`QuadComputeCellNode(BYTE* self, BYTE* entry)`**: Pure walk matching `0x00994C8B..0x00994CE2` **without** `add dword ptr [edi], -1` (`0x994CB8`), using vector 0 stride `((int)(*(BYTE**)(self+0x1C) - *(BYTE**)(self+0x18)) >> 3) >> 2` and `x` (`+0x28`) weight 1, `y` (`+0x2C`) weight 2.
+- **`HookedQuadInsert`**: calls `g_origQuadInsert` unconditionally first; checks owner thread; reads `linkSlot = *(entry+0x10)`, `oldHead = *(entry+0x14)`; returns if either NULL; `curNode = linkSlot - 4; ++g_f30ShadowGen;`; if `sc` found verifies `sc->count >= 1 && sc->count <= sc->cap && sc->headEntry == oldHead && sc->items[sc->count-1].entry == oldHead` before growing/appending (else evicts `sc`); if not found and `*(oldHead+0x14) == NULL` allocates cell with `[oldHead, entry]`.
+- **`HookedQuadRemove`**: **always** calls `g_origQuadRemove` unconditionally. Pre-orig: if `track && g_f30LiveCells > 0`, validates `linkSlot = *(entry+0x10)` is non-NULL and `*(BYTE**)linkSlot == entry` before calling `QuadComputeCellNode` (else marks anomaly). Post-orig: on anomaly or reverse-scan miss in found `sc`, performs conservative global flush (`QuadShadowFlushAll`: `++g_f30ShadowGen` + full 4096-slot freelist rebuild + hash clear + `g_f30LiveCells = 0`), eliminating stale-`sc` UAF completely. On normal hit, `memmove`, update `sc->headEntry = *(curNode+4)`, evict if `count <= 1 || headEntry == NULL || items[count-1].entry != headEntry`.
+- **`HookedQuadClear`**: calls `g_origQuadClear` unconditionally, then if owner thread calls `QuadShadowFlushAll()`.
+
+## 5. Query Fast Path (`QuadtreeQueryImpl`)
+- Check `useShadow = g_f30ShadowEnabled && !g_f30ShadowDisabled && g_f30OwnerTid != 0 && __readfsdword(0x24) == (DWORD)g_f30OwnerTid;` once at entry; increment/decrement `g_f30QueryDepth` around query body.
+- For multi-entry cell (`entry != NULL && *(entry+0x14) != NULL`), verify `sc != NULL && sc->curNode == curNode && sc->headEntry == entry && sc->count >= 2 && sc->count <= sc->cap && sc->items[sc->count-1].entry == entry`.
+- **Mode 0** (`g_f30DevirtMode0 && distFn == 0x00994690u`): exact x87 80-bit `QuadMode0DistCheck` (NEVER SSE!).
+- **Mode 1** (arbitrary `distFn`): exact `QuadMode1DistCheck`, checking `g_f30ShadowGen != gen || g_f30ShadowDisabled` after EVERY iteration.
+- **Mode 2** (`center == NULL`): exact SSE AABB + dist (same as v2).
+- **Bounds & null-safe prefetch**: Warmup `j = n-1` down to `max(0, n-6)` (`pdata`, null-checked) and `max(0, n-3)` (`pos`, null-checked, Mode 0/2). Inside loop `i = n-1..0`, strictly guard `if (i >= 6)` for `items[i-6].pdata` and `if (i >= 3)` for `*(float**)(items[i-3].pdata + 4)` with null checks on both `pdata` and `pos`.
+- **Re-entrancy hand-off**: Snapshot `curEntry = items[i].entry` and `pdata = items[i].pdata` BEFORE callbacks; check `g_f30ShadowGen != gen || g_f30ShadowDisabled` unconditionally after every callback path (including `obj == NULL` or `FilterChainPass` reject); on break set `entry = *(BYTE**)(curEntry + 0x14)` (matching original `0x996BF7..BFB`) and fall through naturally to Step 2I's `while (entry != NULL)` batched live-link loop.
+
