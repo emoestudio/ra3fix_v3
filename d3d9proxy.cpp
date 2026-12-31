@@ -63,30 +63,47 @@ static int g_cfgAptCli = 0;
 static int g_cfgPathfindOpt = 1;
 static int g_cfgHashOpt = 1;
 static int g_cfgSapPairOpt = 1;
-static int g_cfgAllocBinOpt = 1;
+static int g_cfgAllocBinOpt = 0;
 static int g_cfgPfOverlapOpt = 1;
 static int g_cfgAStarOpt = 1;
 static int g_cfgPfStrategyPoolOpt = 1;
+static int g_cfgPfQueueExpand = 0;
+static int g_cfgPfQueueQ2PerFrame = 2;
+static int g_cfgGridScanOpt = 1;
+static int g_cfgHeapSortOpt = 0;
 static int g_cfgPathBackoff = 0;
 static int g_cfgPathBackoffPeriod = 8;
 static int g_cfgPathBackoffQueueMin = 96;
 static int g_cfgLanNicFix = 1;
 static int g_cfgLanFilterVirtual = 1;
 static char g_cfgLanBindIP[64] = {0};
-static int g_cfgLanExtRule = 1;
+static int g_cfgLanExtRule = 0;
 static int g_cfgExtDisableSW = 0;
 static int g_cfgExtCoronaPVE = 0;
 static int g_cfgExtScatterOre = 0;
 static char g_cfgExtCheatMult[16] = "1.0";
 static char g_cfgExtAICheatMult[16] = "-1.0";
 static int g_cfgActivePairOpt = 1;
+static int g_cfgAIGroupOpt = 1;
+static int g_cfgQuadtreeQueryOpt = 1;
+static int g_cfgWeaponTargetScanOpt = 1;
+static int g_cfgAllyAssistTargetOpt = 1;
+static int g_cfgTeamIdleGroupOpt = 1;
+static volatile DWORD g_aiGrpOwnerTid = 0;
+static volatile LONG g_aiGrpNonOwnerCalls = 0;
+static unsigned __int64 g_aiGrpFastHits = 0;
+static unsigned __int64 g_aiGrpSameHits = 0;
+static unsigned __int64 g_aiGrpMoveHits = 0;
+static unsigned __int64 g_aiGrpReenterHits = 0;
+static unsigned __int64 g_aiGrpFallbacks = 0;
+static unsigned __int64 g_aiGrpClears = 0;
 static int g_cfgObjFilterOpt = 1;
 static int g_cfgAudioNullFix = 1;
 static int g_cfgTeamUafFix = 1;
 static int g_cfgObjLookupNullFix = 1;
-static int g_cfgDesyncLog = 1;
+static int g_cfgDesyncLog = 0;
 static int g_cfgCrashDiag = 1;
-static int g_cfgHangWatchdogSec = 20;
+static int g_cfgHangWatchdogSec = 0;
 
 // ---------------------------------------------------------------------------
 // Multi-build address table: Retail/Origin (0x4A53BB67) & Steam (0x50185C01)
@@ -143,6 +160,117 @@ static const PfStrategyAddrs kSteamPfStrat = {
     0x006DA200u, 0x00C20048u,
     0x006DA230u, 0x00C20030u,
     0x00C2001Cu
+};
+
+struct Phase5Addrs {
+    // F25: PfQueueExpand internal VAs
+    DWORD pfXferErrStrVA;
+    DWORD pfXferObjIdVA;
+    DWORD pfObjMapLockVA;
+    DWORD pfObjMapUnlockVA;
+    DWORD pfObjMapMtxVA;
+    DWORD pfObjMapLockTagVA;
+    DWORD pfPreUpdateVA;
+    DWORD theGlobalDataVA;
+    DWORD pfAiRecomputeVA;
+    DWORD pfPathRecomputeVA;
+
+    // F27: GridScanOpt
+    DWORD gridScanLineRva;
+
+    // F28: HeapSortOpt
+    DWORD pushHeap8Rva;
+    DWORD adjustHeap8Rva;
+
+    // F29: AIGroupOpt v3
+    DWORD theAIVA;
+    DWORD aiGroupOnEmptyVA;
+    DWORD aiGroupAddRva;
+    DWORD aiGroupRemoveRva;
+    DWORD aiGroupDtorRva;
+    DWORD objLeaveGroupRva;
+    DWORD objEnterGroupRva;
+    DWORD aiGroupSize1Rva;
+
+    // F30: QuadtreeQueryOpt v2
+    DWORD quadtreeQueryRva;
+    DWORD quadResultsAppendRva;
+    DWORD quadPdataGetObjRva;
+    DWORD quadFilterChainPassVA;
+    DWORD quadDefaultDistFnVA;
+
+    // F31: WeaponTargetScanOpt v2
+    DWORD weaponTargetScanRva;
+    DWORD weaponSlotGetC4Rva;
+    DWORD weaponSlotRetNullRva;
+    DWORD trackerGetTargetRva;
+    DWORD trackerInnerRva;
+    DWORD trackerFA70Rva;
+    DWORD tracker66D0Rva;
+
+    // F32: AllyAssistTargetOpt v3
+    DWORD objGetVictimRva;
+    DWORD objGetAiTtRva;
+    DWORD allyAssistLoopRva;
+    DWORD allyAssistAcceptRva;
+
+    // F33: TeamIdleGroupOpt
+    DWORD teamIdleCheckRva;
+    DWORD modGetTeamRva;
+    DWORD getTeamMembersRva;
+    DWORD objKindOfMaskRva;
+    DWORD aiGroupPred5410Rva;
+    DWORD aiGroupPred5460Rva;
+    DWORD createGroupRva;
+    DWORD populateTeamGroupRva;
+    DWORD aiGroupVtableVA;
+    DWORD float10Rva;
+};
+
+static const Phase5Addrs kRetailP5 = {
+    // F25
+    0x00C1889Cu, 0x00545BE0u, 0x00A2AF50u, 0x00A2B000u, 0x00CD8D80u,
+    0x00C187ACu, 0x006B4160u, 0x00CE3E2Cu, 0x0070D950u, 0x006B1F50u,
+    // F27
+    0x5902A0u,
+    // F28
+    0x5945D0u, 0x595110u,
+    // F29
+    0x00CE8908u, 0x008139F0u,
+    0x4217C0u, 0x415020u, 0x414FA0u, 0x2DDED0u, 0x2FCD20u, 0x415131u,
+    // F30
+    0x596AD0u, 0x5968A0u, 0x3C25A0u, 0x00994280u, 0x00994690u,
+    // F31
+    0x2F7D90u, 0x323E10u, 0x4805C0u, 0x429810u, 0x429640u, 0x41FA70u, 0x4266D0u,
+    // F32
+    0x2FC780u, 0x2DDC10u, 0x437BA4u, 0x437BDDu,
+    // F33
+    0x30CAC0u, 0x2EF740u, 0x4351E0u, 0x3DF6C0u,
+    0x405410u, 0x405460u, 0x4211E0u, 0x43C8D0u,
+    0x00C5A00Cu, 0x7E66D4u
+};
+
+static const Phase5Addrs kSteamP5 = {
+    // F25
+    0x00C1FBC4u, 0x005871E0u, 0x009C9880u, 0x009C9930u, 0x00CDDF20u,
+    0x00C1FAD4u, 0x006F2AF0u, 0x00CE8FBCu, 0x0074BD60u, 0x006F08E0u,
+    // F27
+    0x721540u,
+    // F28
+    0x725860u, 0x7263A0u,
+    // F29
+    0x00CEDA98u, 0x00851BD0u,
+    0x45F950u, 0x453200u, 0x453180u, 0x31C410u, 0x33B130u, 0x453311u,
+    // F30
+    0x727D60u, 0x727B30u, 0x4008F0u, 0x00B25520u, 0x00B25920u,
+    // F31
+    0x3361A0u, 0x6FD530u, 0x6F8B40u, 0x467980u, 0x4677B0u, 0x45DC00u, 0x464860u,
+    // F32
+    0x33AB90u, 0x31C150u, 0x475D44u, 0x475D7Du,
+    // F33
+    0x34AED0u, 0x32DAF0u, 0x473350u, 0x41D9E0u,
+    0x4435D0u, 0x443620u, 0x45F370u, 0x47A980u,
+    0x00C60F94u, 0x7E6684u
 };
 
 struct GameBuildAddrs {
@@ -210,6 +338,13 @@ struct GameBuildAddrs {
     DWORD pfAddObjCallRva;
     DWORD pfCellPoolVA;
     const PfStrategyAddrs* pfStrat;
+    DWORD hashLookup24Rva;
+    DWORD pfMgrDtorRva;
+    DWORD pfMgrEnqQ1Rva;
+    DWORD pfMgrEnqQ2Rva;
+    DWORD pfMgrQueueXferRva;
+    DWORD pfMgrProcQueuesRva;
+    const Phase5Addrs* p5;
 };
 
 static const GameBuildAddrs kRetailAddrs = {
@@ -227,7 +362,10 @@ static const GameBuildAddrs kRetailAddrs = {
     0x0DC740u, 0x0D9280u, 0x0E39C0u,
     0x2969D0u, 0x28AA20u, 0x28D340u,
     0x2A2350u, 0x29D8CEu,
-    0x2A7895u, 0x00CE3EB4u, &kRetailPfStrat
+    0x2A7895u, 0x00CE3EB4u, &kRetailPfStrat,
+    0x469D00u,
+    0x2927D0u, 0x292830u, 0x2928A0u, 0x28D380u, 0x2B45F0u,
+    &kRetailP5
 };
 
 static const GameBuildAddrs kSteamAddrs = {
@@ -245,7 +383,10 @@ static const GameBuildAddrs kSteamAddrs = {
     0x11E0F0u, 0x11B060u, 0x1253F0u,
     0x2D53B0u, 0x2C9450u, 0x2CBD90u,
     0x2E0CE0u, 0x2DC25Eu,
-    0x2E6225u, 0x00CE9044u, &kSteamPfStrat
+    0x2E6225u, 0x00CE9044u, &kSteamPfStrat,
+    0x4A78F0u,
+    0x2D11A0u, 0x2D1200u, 0x2D1270u, 0x2CBDD0u, 0x2F2F80u,
+    &kSteamP5
 };
 
 static const GameBuildAddrs* g_addr = NULL;
@@ -319,30 +460,41 @@ static void LoadConfig()
     g_cfgPathfindOpt        = GetPrivateProfileIntA("RA3Fix", "PathfindOpt", 1, ini);
     g_cfgHashOpt            = GetPrivateProfileIntA("RA3Fix", "HashOpt", 1, ini);
     g_cfgSapPairOpt         = GetPrivateProfileIntA("RA3Fix", "SapPairOpt", 1, ini);
-    g_cfgAllocBinOpt        = GetPrivateProfileIntA("RA3Fix", "AllocBinOpt", 1, ini);
+    g_cfgAllocBinOpt        = GetPrivateProfileIntA("RA3Fix", "AllocBinOpt", 0, ini);
     g_cfgPfOverlapOpt       = GetPrivateProfileIntA("RA3Fix", "PfOverlapOpt", 1, ini);
     g_cfgAStarOpt           = GetPrivateProfileIntA("RA3Fix", "AStarOpt", 1, ini);
     g_cfgPfStrategyPoolOpt  = GetPrivateProfileIntA("RA3Fix", "PfStrategyPoolOpt", 1, ini);
+    g_cfgPfQueueExpand      = GetPrivateProfileIntA("RA3Fix", "PfQueueExpand", 0, ini);
+    g_cfgPfQueueQ2PerFrame  = GetPrivateProfileIntA("RA3Fix", "PfQueueQ2PerFrame", 2, ini);
+    if (g_cfgPfQueueQ2PerFrame < 1) g_cfgPfQueueQ2PerFrame = 1;
+    if (g_cfgPfQueueQ2PerFrame > 32) g_cfgPfQueueQ2PerFrame = 32;
+    g_cfgGridScanOpt        = GetPrivateProfileIntA("RA3Fix", "GridScanOpt", 1, ini);
+    g_cfgHeapSortOpt        = GetPrivateProfileIntA("RA3Fix", "HeapSortOpt", 0, ini);
     g_cfgPathBackoff        = GetPrivateProfileIntA("RA3Fix", "PathBackoff", 0, ini);
     g_cfgPathBackoffPeriod  = GetPrivateProfileIntA("RA3Fix", "PathBackoffPeriod", 8, ini);
     g_cfgPathBackoffQueueMin = GetPrivateProfileIntA("RA3Fix", "PathBackoffQueueMin", 96, ini);
     g_cfgLanNicFix          = GetPrivateProfileIntA("RA3Fix", "LanNicFix", 1, ini);
     g_cfgLanFilterVirtual   = GetPrivateProfileIntA("RA3Fix", "LanFilterVirtual", 1, ini);
     GetPrivateProfileStringA("RA3Fix", "LanBindIP", "", g_cfgLanBindIP, sizeof(g_cfgLanBindIP), ini);
-    g_cfgLanExtRule         = GetPrivateProfileIntA("RA3Fix", "LanExtRule", 1, ini);
+    g_cfgLanExtRule         = GetPrivateProfileIntA("RA3Fix", "LanExtRule", 0, ini);
     g_cfgExtDisableSW       = GetPrivateProfileIntA("RA3Fix", "ExtDisableSuperWeapon", 0, ini) ? 1 : 0;
     g_cfgExtCoronaPVE       = GetPrivateProfileIntA("RA3Fix", "ExtCoronaPVE", 0, ini) ? 1 : 0;
     g_cfgExtScatterOre      = GetPrivateProfileIntA("RA3Fix", "ExtScatterOre", 0, ini) ? 1 : 0;
     GetPrivateProfileStringA("RA3Fix", "ExtCheatMultiplier", "1.0", g_cfgExtCheatMult, sizeof(g_cfgExtCheatMult), ini);
     GetPrivateProfileStringA("RA3Fix", "ExtAICheatMultiplier", "-1.0", g_cfgExtAICheatMult, sizeof(g_cfgExtAICheatMult), ini);
     g_cfgActivePairOpt      = GetPrivateProfileIntA("RA3Fix", "ActivePairOpt", 1, ini);
+    g_cfgAIGroupOpt         = GetPrivateProfileIntA("RA3Fix", "AIGroupOpt", 1, ini);
+    g_cfgQuadtreeQueryOpt   = GetPrivateProfileIntA("RA3Fix", "QuadtreeQueryOpt", 1, ini);
+    g_cfgWeaponTargetScanOpt = GetPrivateProfileIntA("RA3Fix", "WeaponTargetScanOpt", 1, ini);
+    g_cfgAllyAssistTargetOpt = GetPrivateProfileIntA("RA3Fix", "AllyAssistTargetOpt", 1, ini);
+    g_cfgTeamIdleGroupOpt   = GetPrivateProfileIntA("RA3Fix", "TeamIdleGroupOpt", 1, ini);
     g_cfgObjFilterOpt       = GetPrivateProfileIntA("RA3Fix", "ObjFilterOpt", 1, ini);
     g_cfgAudioNullFix       = GetPrivateProfileIntA("RA3Fix", "AudioNullFix", 1, ini);
     g_cfgTeamUafFix         = GetPrivateProfileIntA("RA3Fix", "TeamUafFix", 1, ini);
     g_cfgObjLookupNullFix   = GetPrivateProfileIntA("RA3Fix", "ObjLookupNullFix", 1, ini);
-    g_cfgDesyncLog          = GetPrivateProfileIntA("RA3Fix", "DesyncLog", 1, ini);
+    g_cfgDesyncLog          = GetPrivateProfileIntA("RA3Fix", "DesyncLog", 0, ini);
     g_cfgCrashDiag          = GetPrivateProfileIntA("RA3Fix", "CrashDiag", 1, ini);
-    g_cfgHangWatchdogSec    = GetPrivateProfileIntA("RA3Fix", "HangWatchdogSec", 20, ini);
+    g_cfgHangWatchdogSec    = GetPrivateProfileIntA("RA3Fix", "HangWatchdogSec", 0, ini);
     if (g_cfgLuaBenchIntervalMs < 100) g_cfgLuaBenchIntervalMs = 100;
     if (g_cfgHangWatchdogSec < 0) g_cfgHangWatchdogSec = 0;
     if (g_cfgPathBackoffQueueMin < 1) g_cfgPathBackoffQueueMin = 1;
@@ -437,23 +589,32 @@ static bool RangeWritable(DWORD addr, DWORD size)
     return true;
 }
 
-static void GetGameFrameAndMode(DWORD* frameOut, DWORD* modeOut)
+static bool TryGetGameFrameAndMode(DWORD* frameOut, DWORD* modeOut)
 {
     DWORD frame = 0, mode = 0;
+    bool ok = false;
     if (g_addr) {
         __try {
             DWORD gl = *(DWORD*)(g_addr->theGameLogicVA);
-            if (gl && RangeReadable(gl, 0x14C)) {
+            if (gl >= 0x10000u) {
                 frame = *(DWORD*)(gl + 0x50);
                 mode  = *(DWORD*)(gl + 0x148);
+                ok = true;
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             frame = 0;
             mode = 0;
+            ok = false;
         }
     }
     if (frameOut) *frameOut = frame;
     if (modeOut)  *modeOut  = mode;
+    return ok;
+}
+
+static void GetGameFrameAndMode(DWORD* frameOut, DWORD* modeOut)
+{
+    TryGetGameFrameAndMode(frameOut, modeOut);
 }
 
 static DWORD GetCurrentGameFrame()
@@ -627,9 +788,9 @@ static bool QueryProcessThreadIdsNoAlloc(
     return false;
 }
 
-static bool SuspendOtherThreadsAndPatch(BYTE* t, const BYTE jmp5[5], int patchLen)
+static bool SuspendOtherThreadsAndPatchBytes(BYTE* t, const BYTE* code, int codeLen, int patchLen)
 {
-    if (!t || patchLen < 5) return false;
+    if (!t || !code || codeLen <= 0 || patchLen < codeLen) return false;
     // Global circuit breaker: if any prior patch left a live thread unresumed, refuse further
     // suspend/patch rounds to avoid deadlocking on locks held by that thread.
     if (InterlockedCompareExchange(&g_resumeFailCount, 0, 0) != 0) return false;
@@ -766,8 +927,8 @@ static bool SuspendOtherThreadsAndPatch(BYTE* t, const BYTE jmp5[5], int patchLe
             continue;
         }
 
-        memcpy(t, jmp5, 5);
-        for (int i = 5; i < patchLen; i++) t[i] = 0x90;
+        memcpy(t, code, (SIZE_T)codeLen);
+        for (int i = codeLen; i < patchLen; i++) t[i] = 0x90;
         FlushInstructionCache(GetCurrentProcess(), t, (SIZE_T)patchLen);
         // Preserve patched=true even if ResumeAndCloseThreads records a live resume failure
         // (so callers never free a live trampoline); g_resumeFailCount trips the global circuit
@@ -779,6 +940,12 @@ static bool SuspendOtherThreadsAndPatch(BYTE* t, const BYTE jmp5[5], int patchLe
 
     VirtualFree(buf, 0, MEM_RELEASE);
     return patched;
+}
+
+static bool SuspendOtherThreadsAndPatch(BYTE* t, const BYTE jmp5[5], int patchLen)
+{
+    if (!jmp5 || patchLen < 5) return false;
+    return SuspendOtherThreadsAndPatchBytes(t, jmp5, 5, patchLen);
 }
 
 static bool AtomicWriteJmp(void* target, void* dest, int patchLen)
@@ -1049,6 +1216,21 @@ static bool InstallRawCall(void* target, void* detourFn)
     call5[0] = 0xE8;
     *(DWORD*)(call5 + 1) = (DWORD)detourFn - ((DWORD)target + 5);
     bool patched = SuspendOtherThreadsAndPatch((BYTE*)target, call5, 5);
+    VirtualProtect((void*)alignedAddr, protLen, oldProt, &oldProt);
+    FlushInstructionCache(GetCurrentProcess(), (void*)alignedAddr, protLen);
+    return patched;
+}
+
+static bool InstallInlinePatch(void* target, const BYTE* code, int codeLen, int patchLen)
+{
+    if (!target || !code || codeLen <= 0 || patchLen < codeLen) return false;
+    DWORD alignedAddr = ((DWORD)target) & ~7u;
+    SIZE_T protLen = (SIZE_T)(((DWORD)target - alignedAddr) + (DWORD)(patchLen < 8 ? 8 : patchLen));
+    if (!RangeReadable(alignedAddr, (DWORD)protLen)) return false;
+    DWORD oldProt;
+    if (!VirtualProtect((void*)alignedAddr, protLen, PAGE_EXECUTE_READWRITE, &oldProt))
+        return false;
+    bool patched = SuspendOtherThreadsAndPatchBytes((BYTE*)target, code, codeLen, patchLen);
     VirtualProtect((void*)alignedAddr, protLen, oldProt, &oldProt);
     FlushInstructionCache(GetCurrentProcess(), (void*)alignedAddr, protLen);
     return patched;
@@ -1482,6 +1664,8 @@ static int CmpDouble(const void* a, const void* b)
     return (da > db) - (da < db);
 }
 
+static void LogPfQueueExpandStats();
+
 static void FlushPerfWindow(LARGE_INTEGER now)
 {
     if (g_ftCount < 2) {
@@ -1600,6 +1784,19 @@ static void FlushPerfWindow(LARGE_INTEGER now)
                 Log("PfStrategyPoolOpt: poolHits=%ld heapReuse=%ld fallback=%ld", ph, hr, pf);
             }
         }
+        if (g_cfgAIGroupOpt) {
+            unsigned __int64 fh = g_aiGrpFastHits;
+            unsigned __int64 sh = g_aiGrpSameHits;
+            unsigned __int64 mh = g_aiGrpMoveHits;
+            unsigned __int64 rh = g_aiGrpReenterHits;
+            unsigned __int64 fb = g_aiGrpFallbacks;
+            unsigned __int64 cl = g_aiGrpClears;
+            LONG no = g_aiGrpNonOwnerCalls;
+            if (fh + sh + mh + fb > 0) {
+                Log("AIGroupOpt: fastHits=%llu sameHits=%llu moveHits=%llu reenterHits=%llu fallbacks=%llu clears=%llu nonOwner=%ld ownerTid=%lu",
+                    fh, sh, mh, rh, fb, cl, no, (unsigned long)g_aiGrpOwnerTid);
+            }
+        }
         if (g_cfgPathBackoff) {
             LONG bp = g_pfBackoffPass;
             LONG bs = g_pfBackoffSkip;
@@ -1610,6 +1807,7 @@ static void FlushPerfWindow(LARGE_INTEGER now)
                     bp, bs, bm, mo, g_cfgPathBackoffPeriod, g_cfgPathBackoffQueueMin);
             }
         }
+        LogPfQueueExpandStats();
     }
     g_ftCount = 0;
     g_ftExcludedLong = 0;
@@ -1642,10 +1840,13 @@ static void ReadEnhancerExtRuleSnapshot(EnhancerExtRuleSnapshot* out, DWORD fram
 
 static BYTE __fastcall HookedPresentWrap(void* self, void* /*edx*/, int arg)
 {
-    g_mainThreadId = GetCurrentThreadId();
-    g_lastPresentTick = GetTickCount();
-    InterlockedIncrement(&g_presentSeq);
-    if (g_cfgPfOverlapOpt) {
+    if (g_cfgHangWatchdogSec > 0) {
+        g_mainThreadId = GetCurrentThreadId();
+        g_lastPresentTick = GetTickCount();
+        InterlockedIncrement(&g_presentSeq);
+    }
+    // Keep per-frame belt-and-suspenders bump on Steam (Retail mutator coverage is fully audited)
+    if (g_cfgPfOverlapOpt && (!g_addr || g_addr->isSteam)) {
         InterlockedExchangeAdd((volatile LONG*)&g_pfCellGen, 2);
     }
 
@@ -1810,10 +2011,11 @@ static void PollLuaBenchForState(void* L)
     if (InterlockedCompareExchange(&g_inLuaCallback, 1, 0) != 0)
         return;
 
-    DWORD mode = GetCurrentGameMode();
-    if (IsMultiplayerMode(mode)) {
+    DWORD mode = 0;
+    bool gmOk = TryGetGameFrameAndMode(NULL, &mode);
+    if (!gmOk || IsMultiplayerMode(mode)) {
         g_lastLuaPollTick = now;
-        if (InterlockedCompareExchange(&g_luaMpBlockLogged, 1, 0) == 0) {
+        if (gmOk && InterlockedCompareExchange(&g_luaMpBlockLogged, 1, 0) == 0) {
             Log("LuaBench: BLOCKED in multiplayer session (gameMode=%u) for lockstep safety", mode);
         }
         InterlockedExchange(&g_inLuaCallback, 0);
@@ -2240,8 +2442,8 @@ static void PollAptCliFromPresent()
 
     __try {
         DWORD frame = 0, mode = 0;
-        GetGameFrameAndMode(&frame, &mode);
-        bool inActiveMp = (IsMultiplayerMode(mode) && frame > 0);
+        bool gmOk = TryGetGameFrameAndMode(&frame, &mode);
+        bool inActiveMp = (!gmOk || (IsMultiplayerMode(mode) && frame > 0));
 
         DWORD now = GetTickCount();
 
@@ -2368,8 +2570,8 @@ static void PollAptCliFromPresent()
             }
         }
 
-        // Periodic status refresh (also retries failed publish quickly within 50ms, and runs during SLEEP)
-        if ((g_statusJsonDirty && (DWORD)(now - g_lastStatusJsonTick) >= 50) ||
+        // Periodic status refresh (backoff 1000ms on failed publish to avoid rename storm)
+        if ((g_statusJsonDirty && (DWORD)(now - g_lastStatusJsonTick) >= 1000) ||
             (DWORD)(now - g_lastStatusJsonTick) >= 2000) {
             PublishStatusJson(frame, mode, now);
         }
@@ -2463,7 +2665,7 @@ struct FastDivSlot {
     BYTE  pad;
 };
 
-static const int FAST_DIV_CACHE_SZ = 64;
+static const int FAST_DIV_CACHE_SZ = 1024;
 static FastDivSlot g_fastDivCache[FAST_DIV_CACHE_SZ];
 
 static void ComputeMagicU32(DWORD d, DWORD* outM, BYTE* outS, BYTE* outAdd, BYTE* outPow2)
@@ -2511,16 +2713,14 @@ static void ComputeMagicU32(DWORD d, DWORD* outM, BYTE* outS, BYTE* outAdd, BYTE
 
 static __forceinline DWORD FastModU32(DWORD key, DWORD d)
 {
-    // Direct-mapped 64-entry cache checked FIRST: only non-pow2 divisors (d > 1)
+    // Direct-mapped 1024-entry cache checked FIRST: only non-pow2 divisors (d > 1)
     // are cached, so a hit guarantees d > 1 and skips d==0 / pow2 / isPow2 branches
     // on the prime-bucket hot path without polluting slots with power-of-2 divisors.
-    FastDivSlot* slot = &g_fastDivCache[(d * 2654435761u) >> 26];
+    FastDivSlot* slot = &g_fastDivCache[(d * 2654435761u) >> 22];
     LONG st = slot->state;
     if (st == 2 && slot->d == d) {
         DWORD t = (DWORD)(__emulu(key, slot->m) >> 32);
-        DWORD q = slot->add
-            ? ((((key - t) >> 1) + t) >> slot->s)
-            : (t >> slot->s);
+        DWORD q = !slot->add ? (t >> slot->s) : ((((key - t) >> 1) + t) >> slot->s);
         return key - q * d;
     }
     if (d == 0) return 0; // caller guards bucketCount == 0; avoid UB / #DE
@@ -2568,6 +2768,33 @@ static HashIter32* __fastcall FastHashFind(void* self, void* /*edx*/, HashIter32
     return outIter;
 }
 
+static HashIter32* __fastcall FastHashFindNext24(void* self, void* /*edx*/, HashIter32* outIter, const DWORD* keyPtr)
+{
+    DWORD key = *keyPtr;
+    DWORD bucketCount = *(DWORD*)((BYTE*)self + 8);
+    void** buckets = *(void***)((BYTE*)self + 4);
+    if (bucketCount == 0) {
+        outIter->node = buckets ? *buckets : NULL;
+        outIter->bucket = buckets;
+        return outIter;
+    }
+    DWORD idx = FastModU32(key, bucketCount);
+    void** bptr = buckets + idx;
+    BYTE* node = (BYTE*)(*bptr);
+    while (node) {
+        if (*(DWORD*)node == key) {
+            outIter->node = node;
+            outIter->bucket = bptr;
+            return outIter;
+        }
+        node = *(BYTE**)(node + 0x24);
+    }
+    void** endBucket = buckets + bucketCount;
+    outIter->node = *endBucket;
+    outIter->bucket = endBucket;
+    return outIter;
+}
+
 static void InstallHashLookupOpt(BYTE* exe)
 {
     const DWORD hashRva = g_addr->hashLookupRva;
@@ -2578,12 +2805,30 @@ static void InstallHashLookupOpt(BYTE* exe)
     if (!RangeReadable((DWORD)(exe + hashRva), 16) ||
         memcmp(exe + hashRva, expHash, sizeof(expHash)) != 0) {
         Log("Feature11 SKIP: HashLookupOpt bytes mismatch at %p", exe + hashRva);
-        return;
-    }
-    if (InstallRawJmp(exe + hashRva, (void*)&FastHashFind, 7)) {
+    } else if (InstallRawJmp(exe + hashRva, (void*)&FastHashFind, 7)) {
         Log("Feature11 installed: HashLookupOpt (bit-exact fastmod) @ %p", exe + hashRva);
     } else {
         Log("Feature11 install FAILED @ %p", exe + hashRva);
+    }
+
+    // Feature 11B: eastl::hash_map::find (next @ +0x24, Retail 0x00869D00 / Steam 0x008A78F0, bit-exact fastmod)
+    const DWORD hash24Rva = g_addr->hashLookup24Rva;
+    if (hash24Rva && g_peStamp == g_addr->timeDateStamp) {
+        BYTE* p24 = exe + hash24Rva;
+        static const BYTE expDivEdi[2] = { 0xF7, 0xF7 };
+        static const BYTE expNext24[3] = { 0x8B, 0x40, 0x24 };
+        static const BYTE expRet8[3]   = { 0xC2, 0x08, 0x00 };
+        if (!RangeReadable((DWORD)p24, 0x54) ||
+            memcmp(p24, expHash, sizeof(expHash)) != 0 ||
+            memcmp(p24 + 0x12, expDivEdi, sizeof(expDivEdi)) != 0 ||
+            memcmp(p24 + 0x25, expNext24, sizeof(expNext24)) != 0 ||
+            memcmp(p24 + 0x50, expRet8, sizeof(expRet8)) != 0) {
+            Log("Feature11B SKIP: HashLookupOpt24 bytes mismatch at %p", p24);
+        } else if (InstallRawJmp(p24, (void*)&FastHashFindNext24, 7)) {
+            Log("Feature11B installed: HashLookupOpt24 (bit-exact fastmod, next+0x24) @ %p", p24);
+        } else {
+            Log("Feature11B install FAILED @ %p", p24);
+        }
     }
 }
 
@@ -3006,7 +3251,7 @@ static void InstallAllocBinOpt(BYTE* exe)
 //          - GridInit             (RVA 0x2ADB10, 6B, initializes grid & sets grid+8=1)
 //          - GridTeardown         (RVA 0x294C80, 7B, tears down pathfind grid)
 //        plus grid pointer in cache key, bypass caching when grid==NULL or grid[8]==0,
-//        and per-frame bump in HookedPresentWrap as belt-and-suspenders.
+//        and Steam-only per-frame bump in HookedPresentWrap (Retail mutators are fully audited).
 //   14B: Skip redundant double cell lookup in sub_68E960 (RVA 0x28EC39, 8B)
 //        when ownerLayer ([ctx->ownerObj + 0x454]) == queryLayer ([esp+0x58]).
 // ---------------------------------------------------------------------------
@@ -3028,7 +3273,7 @@ struct __declspec(align(64)) PfMemoEntry {
     DWORD chunkGen1;
     DWORD chunkGen2;
     DWORD chunkGen3;
-    DWORD pad2;
+    volatile LONG seq;  // per-slot seqlock: odd = writer active, even = published (monotonic, ABA-free)
 };
 typedef char PfMemoEntry_SizeCheck[(sizeof(PfMemoEntry) == 64) ? 1 : -1];
 
@@ -3187,6 +3432,31 @@ static __forceinline void PfBumpGridCellOrGlobal(
         InterlockedExchangeAdd((volatile LONG*)&g_pfChunkGen[PfChunkIndex(cx, cy)], 2);
         bumped = true;
     }
+    if (!bumped && g_addr && !g_addr->isSteam && gridCell) {
+        const BYTE* pfMgr = *(const BYTE* const*)(g_addr->thePathfindMgrVA);
+        const BYTE* grid  = pfMgr ? *(const BYTE* const*)(pfMgr + 0x28) : NULL;
+        if (grid) {
+            const BYTE* slab = *(const BYTE* const*)(grid + 0x00);
+            int maxX = *(const int*)(grid + 0x14);
+            int maxY = *(const int*)(grid + 0x18);
+            if (slab && maxX >= 0 && maxY >= 0 && maxX < 4096 && maxY < 4096) {
+                DWORD height = (DWORD)(maxY + 1);
+                DWORD totalCells = (DWORD)(maxX + 1) * height;
+                DWORD ptr  = (DWORD)gridCell;
+                DWORD base = (DWORD)slab;
+                if (ptr >= base) {
+                    DWORD diff = ptr - base;
+                    if (diff < totalCells * 0x30u && (diff % 0x30u) == 0) {
+                        DWORD cellIdx = diff / 0x30u;
+                        int cx = (int)(cellIdx / height);
+                        int cy = (int)(cellIdx % height);
+                        InterlockedExchangeAdd((volatile LONG*)&g_pfChunkGen[PfChunkIndex(cx, cy)], 2);
+                        bumped = true;
+                    }
+                }
+            }
+        }
+    }
     if (!bumped) {
         InterlockedExchangeAdd((volatile LONG*)&g_pfCellGen, 2);
     }
@@ -3279,11 +3549,23 @@ static void __declspec(naked) HookedSubgridDescRebuild()
     }
 }
 
+static DWORD g_pfPostUpdCheckFlags = 0;
+
 static void __declspec(naked) HookedGridPostUpdate()
 {
     __asm {
+        cmp  dword ptr [g_pfPostUpdCheckFlags], 0
+        je   L_gpu_bump
+        test ecx, ecx
+        je   L_gpu_bump
+        cmp  byte ptr [ecx + 0x14CE5], 0
+        jne  L_gpu_bump
+        cmp  byte ptr [ecx + 0x14CE4], 0
+        je   L_gpu_skip
+    L_gpu_bump:
         lock add dword ptr [g_pfCellGen], 2
-        jmp dword ptr [g_origGridPostUpdate]
+    L_gpu_skip:
+        jmp  dword ptr [g_origGridPostUpdate]
     }
 }
 
@@ -3387,7 +3669,9 @@ static void __cdecl HookedCheckGoalOverlap(
     h ^= h >> 13;
 
     PfMemoEntry& e = g_pfMemoTable[h & (PF_MEMO_SIZE - 1)];
-    if (e.gen == gen && e.gridPtr == gridPtr &&
+    LONG s0 = e.seq;
+    _ReadBarrier();
+    if ((s0 & 1) == 0 && e.gen == gen && e.gridPtr == gridPtr &&
         e.chunkGen0 == g00 && e.chunkGen1 == g10 &&
         e.chunkGen2 == g01 && e.chunkGen3 == g11) {
         __m128i k0 = _mm_set_epi32((int)sy, (int)sx, (int)cy, (int)cx);
@@ -3395,14 +3679,18 @@ static void __cdecl HookedCheckGoalOverlap(
         __m128i d0 = _mm_xor_si128(_mm_load_si128((const __m128i*)&e.key[0]), k0);
         __m128i d1 = _mm_xor_si128(_mm_load_si128((const __m128i*)&e.key[4]), k1);
         __m128i diff = _mm_or_si128(d0, d1);
-        if (_mm_movemask_epi8(_mm_cmpeq_epi32(diff, _mm_setzero_si128())) == 0xFFFF &&
-            g_pfCellGen == gen &&
-            (!g_pfChunkEnabled || (singleChunk ? (g_pfChunkGen[idx00] == g00)
-                : (g_pfChunkGen[idx00] == g00 && g_pfChunkGen[idx10] == g10 &&
-                   g_pfChunkGen[idx01] == g01 && g_pfChunkGen[idx11] == g11)))) {
-            g_pfMemoHits++;
-            if (e.found) ctx->found = 1;
-            return;
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(diff, _mm_setzero_si128())) == 0xFFFF) {
+            BYTE hitFound = e.found;
+            _ReadBarrier();
+            if (e.seq == s0 &&
+                g_pfCellGen == gen &&
+                (!g_pfChunkEnabled || (singleChunk ? (g_pfChunkGen[idx00] == g00)
+                    : (g_pfChunkGen[idx00] == g00 && g_pfChunkGen[idx10] == g10 &&
+                       g_pfChunkGen[idx01] == g01 && g_pfChunkGen[idx11] == g11)))) {
+                g_pfMemoHits++;
+                if (hitFound) ctx->found = 1;
+                return;
+            }
         }
     }
 
@@ -3417,22 +3705,26 @@ static void __cdecl HookedCheckGoalOverlap(
         (!g_pfChunkEnabled || (singleChunk ? (g_pfChunkGen[idx00] == g00)
             : (g_pfChunkGen[idx00] == g00 && g_pfChunkGen[idx10] == g10 &&
                g_pfChunkGen[idx01] == g01 && g_pfChunkGen[idx11] == g11)))) {
-        e.gen       = 0;
-        e.gridPtr   = gridPtr;
-        e.chunkGen0 = g00;
-        e.chunkGen1 = g10;
-        e.chunkGen2 = g01;
-        e.chunkGen3 = g11;
-        e.key[0]    = cx;
-        e.key[1]    = cy;
-        e.key[2]    = sx;
-        e.key[3]    = sy;
-        e.key[4]    = angleBits;
-        e.key[5]    = layer;
-        e.key[6]    = ownerLayer;
-        e.key[7]    = otherObj;
-        e.found     = resFound;
-        e.gen       = gen;
+        LONG ws = e.seq;
+        if ((ws & 1) == 0 && InterlockedCompareExchange(&e.seq, ws + 1, ws) == ws) {
+            e.gen       = gen;
+            e.gridPtr   = gridPtr;
+            e.chunkGen0 = g00;
+            e.chunkGen1 = g10;
+            e.chunkGen2 = g01;
+            e.chunkGen3 = g11;
+            e.key[0]    = cx;
+            e.key[1]    = cy;
+            e.key[2]    = sx;
+            e.key[3]    = sy;
+            e.key[4]    = angleBits;
+            e.key[5]    = layer;
+            e.key[6]    = ownerLayer;
+            e.key[7]    = otherObj;
+            e.found     = resFound;
+            _WriteBarrier();
+            e.seq       = ws + 2;
+        }
     }
 }
 
@@ -3505,15 +3797,16 @@ static void InstallPathfindOverlapOpt(BYTE* exe)
         !RangeReadable((DWORD)(exe + chkRva),     16) || memcmp(exe + chkRva,     expChk,     5) != 0) {
         Log("Feature14A SKIP: PathfindOverlapOpt bytes mismatch");
     } else {
-        // Enable 64x64 per-chunk (16x16 cell) versioning on Retail & Steam when PfOverlapOpt=1
-        // and AddObjToCell callsite bytes match (PfOverlapOpt=2 uses transparent naked global-gen hooks)
+        // Enable 64x64 per-chunk (16x16 cell) versioning and dirty-flag skip on exact Retail & Steam
+        // when PfOverlapOpt=1 and AddObjToCell callsite bytes match (PfOverlapOpt=2 uses global-gen hooks)
+        const bool exactBuild = (g_peStamp == g_addr->timeDateStamp);
         BYTE expAddObjCall[10] = { 0xB9, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0 };
         const DWORD addCallRva = g_addr->pfAddObjCallRva;
         if (addCallRva && g_addr->pfCellPoolVA && g_cfgPfOverlapOpt == 1) {
             *(DWORD*)(expAddObjCall + 1) = g_addr->pfCellPoolVA;
             *(DWORD*)(expAddObjCall + 6) = allocRva - (addCallRva + 10u);
         }
-        if (addCallRva && g_addr->pfCellPoolVA &&
+        if (exactBuild && addCallRva && g_addr->pfCellPoolVA &&
             g_cfgPfOverlapOpt == 1 &&
             RangeReadable((DWORD)(exe + addCallRva), 16) &&
             memcmp(exe + addCallRva, expAddObjCall, 10) == 0) {
@@ -3523,6 +3816,7 @@ static void InstallPathfindOverlapOpt(BYTE* exe)
             g_pfAddObjRetAddr = 0;
             g_pfChunkEnabled  = false;
         }
+        g_pfPostUpdCheckFlags = g_pfChunkEnabled ? 1u : 0u;
 
         void* fnRem     = g_pfChunkEnabled ? (void*)&HookedRemoveObjFromCells : (void*)&HookedRemoveObjFromCellsGlobal;
         void* fnSetType = g_pfChunkEnabled ? (void*)&HookedSetCellType        : (void*)&HookedSetCellTypeGlobal;
@@ -3636,8 +3930,13 @@ static __forceinline bool PfQueueScanRangeSSE2(const DWORD* buf, DWORD lo, DWORD
     return false;
 }
 
+// Forward declaration for Feature 25 (PfQueueExpand) O(1) contains hook
+static bool PfExpTryContains(const BYTE* queue, DWORD target, BYTE* outFound);
+
 static BYTE __fastcall HookedPfQueueContains(const BYTE* queue, void* /*edx*/, const DWORD* pVal)
 {
+    BYTE expFound = 0;
+    if (PfExpTryContains(queue, *pVal, &expFound)) return expFound;
     DWORD head = *(const DWORD*)(queue + 0x800);
     DWORD tail = *(const DWORD*)(queue + 0x804);
     if (head == tail) return 0;
@@ -3660,7 +3959,7 @@ static BYTE __fastcall HookedPfQueueContains(const BYTE* queue, void* /*edx*/, c
     return 0;
 }
 
-static void InstallAStarOpt(BYTE* exe)
+static void InstallAStarOpt(BYTE* exe, bool skipQueueDedup)
 {
     // 20A: OpenClear (11B prologue check, 5B JMP)
     if (g_addr->astarOpenClearRva) {
@@ -3689,7 +3988,9 @@ static void InstallAStarOpt(BYTE* exe)
     }
 
     // 20C: Path_Manager 512-ring queue dedup (12B prologue check, 6B JMP)
-    if (g_addr->pfQueueContainsRva) {
+    if (skipQueueDedup) {
+        Log("Feature20C SKIP: superseded by Feature25 PfQueueExpand");
+    } else if (g_addr->pfQueueContainsRva) {
         BYTE* p = exe + g_addr->pfQueueContainsRva;
         static const BYTE expQ[12] = { 0x8B, 0x81, 0x00, 0x08, 0x00, 0x00, 0x8B, 0x91, 0x04, 0x08, 0x00, 0x00 };
         if (!RangeReadable((DWORD)p, 16) || memcmp(p, expQ, sizeof(expQ)) != 0) {
@@ -3993,6 +4294,2025 @@ static DWORD g_desyncRetAddr = 0;
 static DWORD g_lastDesyncLogFrame = 0;
 static DWORD g_lastDesyncDumpFrame = 0;
 
+// ---------------------------------------------------------------------------
+// Feature 25: PfQueueExpand (Path_Manager q1/q2 512 -> 4096 ring + O(1) dedup)
+//   Replaces the engine's fixed 512-entry Path_Manager queues (q1 @ +0x24,
+//   q2 @ +0x82C) with 4096-entry shadow ring buffers and an 8192-slot open-
+//   addressed dedup table (Knuth Algorithm R backward-shift deletion, zero
+//   tombstones). Eliminates silent path-request drops under heavy late-game
+//   congestion while preserving full determinism, XferCRC, and Save/Load.
+//   Note: requires all MP peers to run the same PfQueueExpand and PfQueueQ2PerFrame settings.
+// ---------------------------------------------------------------------------
+static const DWORD PF_EXP_CAP        = 4096u; // ring buffer size (max 4095 active items)
+static const DWORD PF_EXP_MASK       = PF_EXP_CAP - 1u;
+static const DWORD PF_EXP_DEDUP_SZ   = 8192u;
+static const DWORD PF_EXP_DEDUP_MASK = PF_EXP_DEDUP_SZ - 1u;
+
+struct PfExpQueue {
+    DWORD items[PF_EXP_CAP];
+    DWORD head;
+    DWORD tail;
+    DWORD dedupKey[PF_EXP_DEDUP_SZ];
+    DWORD dedupGen[PF_EXP_DEDUP_SZ];
+    DWORD gen;
+    volatile LONG enqCount;
+    volatile LONG dupCount;
+    volatile LONG dropCount;
+    volatile LONG maxOcc;
+};
+
+static PfExpQueue    g_pfExpQ1;
+static PfExpQueue    g_pfExpQ2;
+static void*         g_pfExpOwnerPm = NULL;
+static DWORD         g_pfExpOwnerGen = 0;
+static volatile LONG g_pfExpInstalled = 0;
+
+typedef void (__thiscall *PFN_PathMgrDtor)(void* pm);
+typedef BYTE (__thiscall *PFN_PfMgrEnq)(void* pm, DWORD objId);
+typedef void (__thiscall *PFN_CircularQueueXfer)(void* queue, void* xfer);
+typedef void (__thiscall *PFN_PfMgrProcQueues)(void* pm, DWORD arg);
+static PFN_PathMgrDtor       g_origPathMgrDtor = NULL;
+static PFN_PfMgrEnq          g_origPfMgrEnqQ1 = NULL;
+static PFN_PfMgrEnq          g_origPfMgrEnqQ2 = NULL;
+static PFN_CircularQueueXfer g_origCircularQueueXfer = NULL;
+static PFN_PfMgrProcQueues   g_origPfMgrProcQueues = NULL;
+
+static void PfExpQueueReset(PfExpQueue* q)
+{
+    q->head = 0;
+    q->tail = 0;
+    q->gen++;
+    if (q->gen == 0) {
+        memset(q->dedupGen, 0, sizeof(q->dedupGen));
+        q->gen = 1;
+    }
+}
+
+static __forceinline bool PfExpDedupContains(const PfExpQueue* q, DWORD id)
+{
+    DWORD slot = (id * 2654435761u) & PF_EXP_DEDUP_MASK;
+    DWORD gen = q->gen;
+    while (q->dedupGen[slot] == gen) {
+        if (q->dedupKey[slot] == id) return true;
+        slot = (slot + 1u) & PF_EXP_DEDUP_MASK;
+    }
+    return false;
+}
+
+static __forceinline void PfExpDedupInsert(PfExpQueue* q, DWORD id)
+{
+    DWORD slot = (id * 2654435761u) & PF_EXP_DEDUP_MASK;
+    DWORD gen = q->gen;
+    while (q->dedupGen[slot] == gen) {
+        if (q->dedupKey[slot] == id) return;
+        slot = (slot + 1u) & PF_EXP_DEDUP_MASK;
+    }
+    q->dedupGen[slot] = gen;
+    q->dedupKey[slot] = id;
+}
+
+static __forceinline void PfExpDedupRemove(PfExpQueue* q, DWORD id)
+{
+    DWORD slot = (id * 2654435761u) & PF_EXP_DEDUP_MASK;
+    DWORD gen = q->gen;
+    while (q->dedupGen[slot] == gen) {
+        if (q->dedupKey[slot] == id) {
+            DWORD hole = slot;
+            DWORD cur = (hole + 1u) & PF_EXP_DEDUP_MASK;
+            while (q->dedupGen[cur] == gen) {
+                DWORD home = (q->dedupKey[cur] * 2654435761u) & PF_EXP_DEDUP_MASK;
+                if (((cur - home) & PF_EXP_DEDUP_MASK) >= ((cur - hole) & PF_EXP_DEDUP_MASK)) {
+                    q->dedupKey[hole] = q->dedupKey[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1u) & PF_EXP_DEDUP_MASK;
+            }
+            q->dedupGen[hole] = 0;
+            return;
+        }
+        slot = (slot + 1u) & PF_EXP_DEDUP_MASK;
+    }
+}
+
+static void PfExpQueueRebuildDedup(PfExpQueue* q)
+{
+    q->gen++;
+    if (q->gen == 0) {
+        memset(q->dedupGen, 0, sizeof(q->dedupGen));
+        q->gen = 1;
+    }
+    DWORD i = q->head;
+    DWORD steps = 0;
+    while (i != q->tail && steps < PF_EXP_CAP) {
+        PfExpDedupInsert(q, q->items[i]);
+        i = (i + 1u) & PF_EXP_MASK;
+        steps++;
+    }
+}
+
+static __forceinline void PfExpBind(void* pm)
+{
+    if (pm != g_pfExpOwnerPm) {
+        PfExpQueueReset(&g_pfExpQ1);
+        PfExpQueueReset(&g_pfExpQ2);
+        g_pfExpOwnerPm = pm;
+        g_pfExpOwnerGen++;
+    }
+}
+
+static bool PfExpTryContains(const BYTE* queue, DWORD target, BYTE* outFound)
+{
+    if (!g_pfExpInstalled || !g_pfExpOwnerPm) return false;
+    const BYTE* pm = (const BYTE*)g_pfExpOwnerPm;
+    if (queue == pm + 0x24) {
+        *outFound = PfExpDedupContains(&g_pfExpQ1, target) ? 1 : 0;
+        return true;
+    }
+    if (queue == pm + 0x82C) {
+        *outFound = PfExpDedupContains(&g_pfExpQ2, target) ? 1 : 0;
+        return true;
+    }
+    return false;
+}
+
+static BYTE PfExpEnqueue(PfExpQueue* q, DWORD objId)
+{
+    if (PfExpDedupContains(q, objId)) {
+        q->dupCount++;
+        return 1;
+    }
+    DWORD nextTail = (q->tail + 1u) & PF_EXP_MASK;
+    if (nextTail == q->head) {
+        q->dropCount++;
+        return 0;
+    }
+    q->items[q->tail] = objId;
+    q->tail = nextTail;
+    PfExpDedupInsert(q, objId);
+    q->enqCount++;
+    LONG occ = (LONG)((q->tail - q->head) & PF_EXP_MASK);
+    if (occ > q->maxOcc) q->maxOcc = occ;
+    return 1;
+}
+
+static __forceinline bool PfExpPop(PfExpQueue* q, DWORD* outId)
+{
+    if (q->head == q->tail) return false;
+    DWORD id = q->items[q->head];
+    q->head = (q->head + 1u) & PF_EXP_MASK;
+    PfExpDedupRemove(q, id);
+    *outId = id;
+    return true;
+}
+
+static void __fastcall HookedPathMgrDtor(void* pm, void* /*edx*/)
+{
+    if (g_pfExpInstalled && pm && pm == g_pfExpOwnerPm) {
+        PfExpQueueReset(&g_pfExpQ1);
+        PfExpQueueReset(&g_pfExpQ2);
+        g_pfExpOwnerPm = NULL;
+        g_pfExpOwnerGen++;
+    }
+    g_origPathMgrDtor(pm);
+}
+
+static BYTE __fastcall HookedPfMgrEnqQ1(void* pm, void* /*edx*/, DWORD objId)
+{
+    if (!g_pfExpInstalled) return g_origPfMgrEnqQ1(pm, objId);
+    PfExpBind(pm);
+    return PfExpEnqueue(&g_pfExpQ1, objId);
+}
+
+static BYTE __fastcall HookedPfMgrEnqQ2(void* pm, void* /*edx*/, DWORD objId)
+{
+    if (!g_pfExpInstalled) return g_origPfMgrEnqQ2(pm, objId);
+    PfExpBind(pm);
+    return PfExpEnqueue(&g_pfExpQ2, objId);
+}
+
+static void __fastcall HookedCircularQueueXfer(void* queue, void* /*edx*/, void* xfer)
+{
+    if (!g_pfExpInstalled) {
+        g_origCircularQueueXfer(queue, xfer);
+        return;
+    }
+
+    // Check queue ownership against live Path_Manager BEFORE binding/resetting shadow state
+    BYTE* pfMgr = *(BYTE* const*)(g_addr->thePathfindMgrVA);
+    BYTE* livePm = pfMgr ? *(BYTE* const*)(pfMgr + 0x2C) : NULL;
+    PfExpQueue* q = NULL;
+    if (livePm) {
+        if (queue == livePm + 0x24) q = &g_pfExpQ1;
+        else if (queue == livePm + 0x82C) q = &g_pfExpQ2;
+    }
+    if (!q) {
+        g_origCircularQueueXfer(queue, xfer);
+        return;
+    }
+    PfExpBind(livePm);
+
+    if (!xfer || *(const BYTE*)((const BYTE*)xfer + 8) != 0) return;
+
+    typedef void  (__thiscall *XferVerFn)(void* x, BYTE* verAndMax);
+    typedef void* (__thiscall *XferUintFn)(void* x, DWORD* val);
+    typedef void  (__cdecl    *XferErrFn)(void* x, const char* msg);
+    typedef void  (__cdecl    *XferObjIdFn)(void* x, DWORD* objId);
+
+    void** vt = *(void***)xfer;
+    BYTE ver[2] = { 1, 2 }; // minSupported=1 (legacy 512), maxSupported=2 (expanded 4096)
+    ((XferVerFn)vt[0x18 / 4])(xfer, ver);
+
+    if (ver[1] == 1) {
+        // Legacy v1 Load (native 512-entry ring): migrate FIFO items into expanded ring
+        DWORD lHead = 0, lTail = 0, lCap = 0x200u;
+        void* xfer2 = ((XferUintFn)vt[0x6C / 4])(xfer, &lHead);
+        void** vt2 = *(void***)xfer2;
+        ((XferUintFn)vt2[0x6C / 4])(xfer2, &lTail);
+        ((XferUintFn)vt[0x6C / 4])(xfer, &lCap);
+        PfExpQueueReset(q);
+        if (lCap != 0x200u || lHead >= 512u || lTail >= 512u) {
+            ((XferErrFn)vt[0x8C / 4])(xfer, (const char*)(uintptr_t)g_addr->p5->pfXferErrStrVA);
+            return;
+        }
+        XferObjIdFn xferObjId = (XferObjIdFn)(uintptr_t)g_addr->p5->pfXferObjIdVA;
+        DWORD idx = lHead;
+        while (idx != lTail) {
+            DWORD id = 0;
+            xferObjId(xfer, &id);
+            PfExpEnqueue(q, id);
+            idx = (idx + 1u) & 0x1FFu;
+        }
+        return;
+    }
+    if (ver[1] != 2) {
+        PfExpQueueReset(q);
+        return;
+    }
+
+    // v2 Save/CRC/Load (4096-entry shadow ring); bit0 of *(xfer+4) == 0 means Load
+    const bool isLoad = ((*(const BYTE*)((const BYTE*)xfer + 4) & 1u) == 0u);
+    void* xfer2 = ((XferUintFn)vt[0x6C / 4])(xfer, &q->head);
+    void** vt2 = *(void***)xfer2;
+    ((XferUintFn)vt2[0x6C / 4])(xfer2, &q->tail);
+
+    DWORD cap = PF_EXP_CAP;
+    ((XferUintFn)vt[0x6C / 4])(xfer, &cap);
+    if (cap != PF_EXP_CAP || q->head >= PF_EXP_CAP || q->tail >= PF_EXP_CAP) {
+        PfExpQueueReset(q);
+        ((XferErrFn)vt[0x8C / 4])(xfer, (const char*)(uintptr_t)g_addr->p5->pfXferErrStrVA);
+        return;
+    }
+
+    XferObjIdFn xferObjId = (XferObjIdFn)(uintptr_t)g_addr->p5->pfXferObjIdVA;
+    DWORD i = q->head;
+    while (i != q->tail) {
+        xferObjId(xfer, &q->items[i]);
+        i = (i + 1u) & PF_EXP_MASK;
+    }
+    if (isLoad) {
+        PfExpQueueRebuildDedup(q);
+    }
+}
+
+static BYTE* PfExpFindObjectById(DWORD objId)
+{
+    if (objId == 0) return NULL;
+    BYTE* gameLogic = *(BYTE* const*)(g_addr->theGameLogicVA);
+    if (!gameLogic) return NULL;
+
+    const Phase5Addrs* p5 = g_addr->p5;
+    typedef void (__thiscall *LockFn)(void* mtx, const char* tag);
+    typedef void (__thiscall *UnlockFn)(void* mtx, int arg);
+    LockFn   lockFn   = (LockFn)(uintptr_t)p5->pfObjMapLockVA;
+    UnlockFn unlockFn = (UnlockFn)(uintptr_t)p5->pfObjMapUnlockVA;
+    void*    mtx      = (void*)(uintptr_t)p5->pfObjMapMtxVA;
+
+    lockFn(mtx, (const char*)(uintptr_t)p5->pfObjMapLockTagVA);
+    BYTE* foundObj = NULL;
+    DWORD bucketCount = *(const DWORD*)(gameLogic + 0xC4);
+    void** buckets    = *(void***)(gameLogic + 0xC0);
+    if (bucketCount != 0 && buckets) {
+        DWORD idx = FastModU32(objId, bucketCount);
+        BYTE* node = (BYTE*)buckets[idx];
+        while (node) {
+            if (*(const DWORD*)node == objId) {
+                foundObj = *(BYTE**)(node + 4);
+                break;
+            }
+            node = *(BYTE**)(node + 8);
+        }
+    }
+    unlockFn(mtx, 1);
+    return foundObj;
+}
+
+static volatile LONG  g_pfExpQ2DeqCount = 0;
+static volatile LONG  g_pfExpQ2BudgetSkipCount = 0;
+static volatile LONG  g_pfExpQ2LastBudget = 0;
+static volatile LONG  g_pfExpQ2LastUsedBeforeQ2 = 0;
+
+static volatile LONG  g_objMapWriterTotal[3] = { 0, 0, 0 };
+static volatile LONG  g_objMapWriterNonSim[3] = { 0, 0, 0 };
+static volatile DWORD g_objMapWriterLastNonSimTid[3] = { 0, 0, 0 };
+static void*          g_origObjMapWriter[3] = { NULL, NULL, NULL };
+static volatile LONG  g_step0WriterDiagInstalled = 0;
+
+static void __stdcall RecordObjMapWriterTid(int idx)
+{
+    InterlockedIncrement(&g_objMapWriterTotal[idx]);
+    DWORD simTid = g_mainThreadId;
+    if (simTid != 0) {
+        DWORD tid = GetCurrentThreadId();
+        if (tid != simTid) {
+            InterlockedIncrement(&g_objMapWriterNonSim[idx]);
+            g_objMapWriterLastNonSimTid[idx] = tid;
+        }
+    }
+}
+
+static __declspec(naked) void HookedObjMapWriter0()
+{
+    __asm {
+        pushfd
+        push eax
+        push ecx
+        push edx
+        push 0
+        call RecordObjMapWriterTid
+        pop edx
+        pop ecx
+        pop eax
+        popfd
+        jmp dword ptr [g_origObjMapWriter + 0]
+    }
+}
+
+static __declspec(naked) void HookedObjMapWriter1()
+{
+    __asm {
+        pushfd
+        push eax
+        push ecx
+        push edx
+        push 1
+        call RecordObjMapWriterTid
+        pop edx
+        pop ecx
+        pop eax
+        popfd
+        jmp dword ptr [g_origObjMapWriter + 4]
+    }
+}
+
+static __declspec(naked) void HookedObjMapWriter2()
+{
+    __asm {
+        pushfd
+        push eax
+        push ecx
+        push edx
+        push 2
+        call RecordObjMapWriterTid
+        pop edx
+        pop ecx
+        pop eax
+        popfd
+        jmp dword ptr [g_origObjMapWriter + 8]
+    }
+}
+
+static void InstallStep0WriterTidDiag(BYTE* exe)
+{
+    if (g_addr != &kRetailAddrs || g_peStamp != kRetailAddrs.timeDateStamp) return;
+    BYTE* p0 = exe + 0x000DEAF0; // 0x004DEAF0 hash_map::erase (8-permit writer)
+    BYTE* p1 = exe + 0x000E60F0; // 0x004E60F0 hash_map::insert (8-permit writer)
+    BYTE* p2 = exe + 0x000E2F60; // 0x004E2F60 batch erase (8-permit writer)
+    static const BYTE exp0[7] = { 0x51, 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x10 };
+    static const BYTE exp1[7] = { 0x51, 0x53, 0x56, 0x8B, 0x74, 0x24, 0x10 };
+    static const BYTE exp2[6] = { 0x83, 0xEC, 0x08, 0x53, 0x55, 0x56 };
+    if (!RangeReadable((DWORD)p0, 16) || memcmp(p0, exp0, sizeof(exp0)) != 0 ||
+        !RangeReadable((DWORD)p1, 16) || memcmp(p1, exp1, sizeof(exp1)) != 0 ||
+        !RangeReadable((DWORD)p2, 16) || memcmp(p2, exp2, sizeof(exp2)) != 0) {
+        Log("Step0WriterDiag SKIP: bytes mismatch");
+        return;
+    }
+    bool ok =
+        InstallInlineHook(p0, (void*)&HookedObjMapWriter0, 7, &g_origObjMapWriter[0]) &&
+        InstallInlineHook(p1, (void*)&HookedObjMapWriter1, 7, &g_origObjMapWriter[1]) &&
+        InstallInlineHook(p2, (void*)&HookedObjMapWriter2, 6, &g_origObjMapWriter[2]);
+    if (ok) {
+        InterlockedExchange(&g_step0WriterDiagInstalled, 1);
+        Log("Step0WriterDiag installed @ erase=%p insert=%p batch=%p", p0, p1, p2);
+    }
+}
+
+static void __fastcall HookedPfMgrProcessQueues(void* pmVoid, void* /*edx*/, DWORD unusedArg)
+{
+    if (!g_pfExpInstalled) {
+        g_origPfMgrProcQueues(pmVoid, unusedArg);
+        return;
+    }
+
+    BYTE* pm = (BYTE*)pmVoid;
+    PfExpBind(pm);
+    const DWORD startGen = g_pfExpOwnerGen;
+
+    *(DWORD*)(pm + 0x18) = 0;
+    *(DWORD*)(pm + 0x1C) = 0;
+    *(DWORD*)(pm + 0x20) = 0;
+
+    const Phase5Addrs* p5 = g_addr->p5;
+    typedef void (__thiscall *PreUpdateFn)(void* pmPtr);
+    typedef void (__thiscall *AIRecomputeFn)(void* ai);
+    typedef void (__thiscall *PathRecomputeFn)(void* path);
+
+    ((PreUpdateFn)(uintptr_t)p5->pfPreUpdateVA)(pm);
+    if (g_pfExpOwnerPm != pm || g_pfExpOwnerGen != startGen) return;
+
+    // Drain Q1 (high-priority / player & new path requests) up to per-frame budget
+    while (g_pfExpQ1.head != g_pfExpQ1.tail) {
+        BYTE* globalData = *(BYTE* const*)(uintptr_t)p5->theGlobalDataVA;
+        if (!globalData || *(const DWORD*)(pm + 0x18) >= *(const DWORD*)(globalData + 4)) break;
+        DWORD objId = 0;
+        if (!PfExpPop(&g_pfExpQ1, &objId)) break;
+        if (objId != 0) {
+            BYTE* obj = PfExpFindObjectById(objId);
+            if (obj) {
+                void* ai = *(void**)(obj + 0x374);
+                if (ai) {
+                    ((AIRecomputeFn)(uintptr_t)p5->pfAiRecomputeVA)(ai);
+                    if (g_pfExpOwnerPm != pm || g_pfExpOwnerGen != startGen) return;
+                }
+            }
+        }
+    }
+
+    // Drain Q2 (obstacle avoidance / repath queue) with deterministic floor (q2Min=2) + cap
+    {
+        BYTE* gd0 = *(BYTE* const*)(uintptr_t)p5->theGlobalDataVA;
+        g_pfExpQ2LastBudget = gd0 ? (LONG)*(const DWORD*)(gd0 + 4) : 0;
+        g_pfExpQ2LastUsedBeforeQ2 = (LONG)*(const DWORD*)(pm + 0x18);
+    }
+    int q2Done = 0;
+    int q2Cap  = g_cfgPfQueueQ2PerFrame;
+    int q2Min  = (q2Cap >= 2) ? 2 : q2Cap;
+    while (g_pfExpQ2.head != g_pfExpQ2.tail) {
+        BYTE* globalData = *(BYTE* const*)(uintptr_t)p5->theGlobalDataVA;
+        if (!globalData) break;
+        if (q2Done >= q2Cap) break;
+        if (q2Done >= q2Min && *(const DWORD*)(pm + 0x18) >= *(const DWORD*)(globalData + 4)) {
+            InterlockedIncrement(&g_pfExpQ2BudgetSkipCount);
+            break;
+        }
+        DWORD objId = 0;
+        if (!PfExpPop(&g_pfExpQ2, &objId)) break;
+        if (objId != 0) {
+            BYTE* obj = PfExpFindObjectById(objId);
+            if (obj) {
+                BYTE* ai = *(BYTE**)(obj + 0x374);
+                if (ai) {
+                    void* path = *(void**)(ai + 0x150);
+                    if (path) {
+                        ((PathRecomputeFn)(uintptr_t)p5->pfPathRecomputeVA)(path);
+                        if (g_pfExpOwnerPm != pm || g_pfExpOwnerGen != startGen) return;
+                        q2Done++;
+                        InterlockedIncrement(&g_pfExpQ2DeqCount);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void LogPfQueueExpandStats()
+{
+    if (g_pfExpInstalled) {
+        LONG occ1 = (LONG)((g_pfExpQ1.tail - g_pfExpQ1.head) & PF_EXP_MASK);
+        LONG occ2 = (LONG)((g_pfExpQ2.tail - g_pfExpQ2.head) & PF_EXP_MASK);
+        if (g_pfExpQ1.enqCount + g_pfExpQ2.enqCount > 0) {
+            Log("PfQueueExpand: cap=%u q2Cap=%d q2Min=2 q1(enq=%ld dup=%ld drop=%ld max=%ld occ=%ld) q2(enq=%ld deq=%ld bskip=%ld bud=%ld/%ld dup=%ld drop=%ld max=%ld occ=%ld)",
+                (unsigned)PF_EXP_CAP, g_cfgPfQueueQ2PerFrame,
+                g_pfExpQ1.enqCount, g_pfExpQ1.dupCount, g_pfExpQ1.dropCount, g_pfExpQ1.maxOcc, occ1,
+                g_pfExpQ2.enqCount, g_pfExpQ2DeqCount, g_pfExpQ2BudgetSkipCount,
+                g_pfExpQ2LastUsedBeforeQ2, g_pfExpQ2LastBudget,
+                g_pfExpQ2.dupCount, g_pfExpQ2.dropCount, g_pfExpQ2.maxOcc, occ2);
+        }
+    }
+    if (g_step0WriterDiagInstalled) {
+        Log("Step0ObjMapWriters: simTid=%lu erase=%ld(nonSim=%ld tid=%lu) insert=%ld(nonSim=%ld tid=%lu) batch=%ld(nonSim=%ld tid=%lu)",
+            (unsigned long)g_mainThreadId,
+            g_objMapWriterTotal[0], g_objMapWriterNonSim[0], (unsigned long)g_objMapWriterLastNonSimTid[0],
+            g_objMapWriterTotal[1], g_objMapWriterNonSim[1], (unsigned long)g_objMapWriterLastNonSimTid[1],
+            g_objMapWriterTotal[2], g_objMapWriterNonSim[2], (unsigned long)g_objMapWriterLastNonSimTid[2]);
+    }
+}
+
+static void InstallPfQueueExpand(BYTE* exe)
+{
+    if (!g_addr->p5 || g_peStamp != g_addr->timeDateStamp) {
+        Log("Feature25 SKIP: PfQueueExpand requires exact %s TimeDateStamp 0x%08X",
+            g_addr->name, g_addr->timeDateStamp);
+        return;
+    }
+    if (!g_addr->pfMgrDtorRva || !g_addr->pfMgrEnqQ1Rva || !g_addr->pfMgrEnqQ2Rva ||
+        !g_addr->pfMgrQueueXferRva || !g_addr->pfMgrProcQueuesRva) {
+        return;
+    }
+
+    BYTE* pDtor = exe + g_addr->pfMgrDtorRva;
+    BYTE* pQ1   = exe + g_addr->pfMgrEnqQ1Rva;
+    BYTE* pQ2   = exe + g_addr->pfMgrEnqQ2Rva;
+    BYTE* pXfer = exe + g_addr->pfMgrQueueXferRva;
+    BYTE* pProc = exe + g_addr->pfMgrProcQueuesRva;
+
+    static const BYTE expDtor[7] = { 0x53, 0x8B, 0xD9, 0x56, 0x8D, 0x73, 0x14 };
+    static const BYTE expQ1[8]   = { 0x56, 0x8D, 0x71, 0x24, 0x8D, 0x44, 0x24, 0x08 };
+    static const BYTE expQ2[7]   = { 0x56, 0x8D, 0xB1, 0x2C, 0x08, 0x00, 0x00 };
+    static const BYTE expXfer[7] = { 0x51, 0x55, 0x56, 0x8B, 0x74, 0x24, 0x10 };
+    static const BYTE expProc[6] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8 };
+
+    if (!RangeReadable((DWORD)pDtor, 16) || memcmp(pDtor, expDtor, sizeof(expDtor)) != 0 ||
+        !RangeReadable((DWORD)pQ1,   16) || memcmp(pQ1,   expQ1,   sizeof(expQ1))   != 0 ||
+        !RangeReadable((DWORD)pQ2,   16) || memcmp(pQ2,   expQ2,   sizeof(expQ2))   != 0 ||
+        !RangeReadable((DWORD)pXfer, 16) || memcmp(pXfer, expXfer, sizeof(expXfer)) != 0 ||
+        !RangeReadable((DWORD)pProc, 16) || memcmp(pProc, expProc, sizeof(expProc)) != 0) {
+        Log("Feature25 SKIP: PfQueueExpand bytes mismatch");
+        return;
+    }
+
+    PfExpQueueReset(&g_pfExpQ1);
+    PfExpQueueReset(&g_pfExpQ2);
+    g_pfExpOwnerPm = NULL;
+
+    // Install all 5 as inline hooks with saved trampolines; hooks pass through to orig
+    // until InterlockedExchange(&g_pfExpInstalled, 1) publishes atomic all-or-nothing activation.
+    bool ok =
+        InstallInlineHook(pDtor, (void*)&HookedPathMgrDtor,        7, (void**)&g_origPathMgrDtor) &&
+        InstallInlineHook(pXfer, (void*)&HookedCircularQueueXfer,  7, (void**)&g_origCircularQueueXfer) &&
+        InstallInlineHook(pQ1,   (void*)&HookedPfMgrEnqQ1,         8, (void**)&g_origPfMgrEnqQ1) &&
+        InstallInlineHook(pQ2,   (void*)&HookedPfMgrEnqQ2,         7, (void**)&g_origPfMgrEnqQ2) &&
+        InstallInlineHook(pProc, (void*)&HookedPfMgrProcessQueues, 6, (void**)&g_origPfMgrProcQueues);
+
+    if (ok) {
+        InterlockedExchange(&g_pfExpInstalled, 1);
+        Log("Feature25 installed: PfQueueExpand (cap=%u q2PerFrame=%d O(1) dedup; MP peers must match both) @ q1=%p q2=%p proc=%p",
+            (unsigned)PF_EXP_CAP, g_cfgPfQueueQ2PerFrame, pQ1, pQ2, pProc);
+    } else {
+        Log("Feature25 install FAILED (all hooks remain in pass-through to native queues)");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 27: GridScanOpt (Retail-1.12 RVA 0x5902A0, 100% bit-exact)
+//   Replaces the broadphase circle-grid scanline linker (0x009902A0) and
+//   inlines its bounds-clipping helper (0x0098FFD0). Eliminates repeated
+//   imul 0x34, per-iteration ctx->cur writebacks, and per-iteration pool-end
+//   branches while preserving exact partial-link and clipped-flag semantics.
+// ---------------------------------------------------------------------------
+struct GridScanCtx {
+    BYTE* grid;     // +0x00: grid->+0x3C = W, +0x40 = H, +0x44 = cells (stride 0x34)
+    BYTE* cur;      // +0x04: current free node pointer (stride 0x10)
+    BYTE* end;      // +0x08: pool end pointer
+    BYTE* clipped;  // +0x0C: byte flag set to 1 when clipped / out-of-bounds
+};
+
+static bool __fastcall FastGridScanLine(GridScanCtx* ctx, void* /*edx*/, int x0, int x1, int y)
+{
+    const BYTE* grid = ctx->grid;
+    const int gridW = *(const int*)(grid + 0x3C);
+    const int gridH = *(const int*)(grid + 0x40);
+    if (x1 < 0 || x0 >= gridW || y < 0 || y >= gridH) {
+        *ctx->clipped = 1;
+        return true;
+    }
+
+    bool inBounds = true;
+    if (x1 < x0) x1 = x0;
+
+    int cx0 = x0;
+    if (cx0 <= 0) {
+        cx0 = 0;
+        inBounds = false;
+    }
+    int cx1Excl;
+    if (x1 < gridW) {
+        cx1Excl = x1 + 1;
+    } else {
+        cx1Excl = gridW;
+        inBounds = false;
+    }
+    if (!inBounds) {
+        *ctx->clipped = 1;
+    }
+
+    const int count = cx1Excl - cx0;
+    if (count <= 0) return true;
+
+    BYTE* node = ctx->cur;
+    BYTE* const end = ctx->end;
+    const size_t avail = (node < end) ? (((size_t)(end - node) + 0x0Fu) >> 4) : 0u;
+    const bool exhausted = ((size_t)count > avail);
+    const int n = exhausted ? (int)avail : count;
+    if (n == 0) return false;
+
+    const ptrdiff_t cellIdx = (ptrdiff_t)y * (ptrdiff_t)gridW + (ptrdiff_t)cx0;
+    BYTE* cell = *(BYTE* const*)(grid + 0x44) + ((cellIdx << 5) + (cellIdx << 4) + (cellIdx << 2));
+
+    for (int i = 0; i < n; ++i) {
+        if (i + 2 < n) _mm_prefetch((const char*)(cell + 0x68), _MM_HINT_T0);
+        BYTE* head = *(BYTE**)cell;
+        *(BYTE**)node = cell;
+        BYTE* prevSlot = node + 0x0C;
+        *(BYTE**)prevSlot = head;
+        if (head) *(BYTE**)(head + 0x08) = prevSlot;
+        *(BYTE**)(node + 0x08) = cell;
+        *(BYTE**)cell = node;
+        node += 0x10;
+        cell += 0x34;
+    }
+
+    ctx->cur = node;
+    return !exhausted;
+}
+
+static void InstallGridScanOpt(BYTE* exe)
+{
+    if (!g_addr->p5 || g_peStamp != g_addr->timeDateStamp || !g_addr->p5->gridScanLineRva) return;
+    BYTE* pScan = exe + g_addr->p5->gridScanLineRva;
+    static const BYTE expScan[16] = {
+        0x51, 0x8B, 0x44, 0x24, 0x10, 0x53, 0x55, 0x56,
+        0x57, 0x50, 0x8B, 0xD9, 0x8D, 0x4C, 0x24, 0x20
+    };
+    if (!RangeReadable((DWORD)(uintptr_t)pScan, 0x28) || memcmp(pScan, expScan, sizeof(expScan)) != 0) {
+        Log("Feature27 SKIP: GridScanLine signature mismatch @ %p", pScan);
+        return;
+    }
+    // Verify call helper at +0x22 (E8 09 FD FF FF, disp -0x2F7 on both Retail & Steam)
+    if (pScan[0x22] != 0xE8 || *(const int*)(pScan + 0x23) != -0x2F7) {
+        Log("Feature27 SKIP: GridScanLine helper call mismatch @ %p", pScan + 0x22);
+        return;
+    }
+    if (InstallRawJmp(pScan, (void*)&FastGridScanLine, 5)) {
+        Log("Feature27 installed: GridScanOpt (inlined clip + batched pool check) @ %p", pScan);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 28: HeapSortOpt (Retail-1.12 / Steam-1.12, bit-exact)
+//   Inlines MSVC std::_Push_heap into std::_Adjust_heap
+//   and uses 64-bit DWORD64 copies for 8-byte {ptr, dist} elements.
+// ---------------------------------------------------------------------------
+struct HeapItem8 {
+    DWORD ptr;
+    float dist;
+};
+
+static __forceinline void FastPushHeap8Impl(HeapItem8* base, int top, int hole, DWORD valPtr, float valDist)
+{
+    int parent = (hole - 1) >> 1;
+    while (hole > top && valDist > base[parent].dist) {
+        *(DWORD64*)&base[hole] = *(const DWORD64*)&base[parent];
+        hole = parent;
+        parent = (hole - 1) >> 1;
+    }
+    base[hole].ptr  = valPtr;
+    base[hole].dist = valDist;
+}
+
+static void __cdecl FastPushHeap8(HeapItem8* base, int top, int hole, DWORD valPtr, float valDist, DWORD /*pred*/)
+{
+    FastPushHeap8Impl(base, top, hole, valPtr, valDist);
+}
+
+static void __cdecl FastAdjustHeap8(HeapItem8* base, int top, int bottom, int hole, DWORD valPtr, float valDist, DWORD /*pred*/)
+{
+    int child = (hole << 1) + 2;
+    while (child < bottom) {
+        if (base[child - 1].dist > base[child].dist) {
+            child -= 1;
+        }
+        *(DWORD64*)&base[hole] = *(const DWORD64*)&base[child];
+        hole = child;
+        child = (hole << 1) + 2;
+    }
+    if (child == bottom) {
+        *(DWORD64*)&base[hole] = *(const DWORD64*)&base[child - 1];
+        hole = child - 1;
+    }
+    FastPushHeap8Impl(base, top, hole, valPtr, valDist);
+}
+
+static void InstallHeapSortOpt(BYTE* exe)
+{
+    if (!g_addr->p5 || g_peStamp != g_addr->timeDateStamp ||
+        !g_addr->p5->pushHeap8Rva || !g_addr->p5->adjustHeap8Rva) return;
+    BYTE* pPush = exe + g_addr->p5->pushHeap8Rva;
+    BYTE* pAdj  = exe + g_addr->p5->adjustHeap8Rva;
+    static const BYTE expPush[16] = {
+        0x8B, 0x4C, 0x24, 0x0C, 0x8B, 0x54, 0x24, 0x04,
+        0x56, 0x8B, 0x74, 0x24, 0x0C, 0x8D, 0x41, 0xFF
+    };
+    static const BYTE expAdj[16] = {
+        0x8B, 0x54, 0x24, 0x10, 0x8B, 0x4C, 0x24, 0x04,
+        0x56, 0x8B, 0x74, 0x24, 0x10, 0x8D, 0x44, 0x12
+    };
+    if (!RangeReadable((DWORD)(uintptr_t)pPush, 0x52) || memcmp(pPush, expPush, sizeof(expPush)) != 0 ||
+        !RangeReadable((DWORD)(uintptr_t)pAdj,  0x7D) || memcmp(pAdj,  expAdj,  sizeof(expAdj))  != 0) {
+        Log("Feature28 SKIP: HeapSortOpt signature mismatch @ push=%p adj=%p", pPush, pAdj);
+        return;
+    }
+    bool ok1 = InstallRawJmp(pPush, (void*)&FastPushHeap8, 8);
+    bool ok2 = InstallRawJmp(pAdj,  (void*)&FastAdjustHeap8, 8);
+    if (ok1 && ok2) {
+        Log("Feature28 installed: HeapSortOpt (inlined push_heap + 64b copy) @ push=%p adj=%p", pPush, pAdj);
+    } else {
+        Log("Feature28 partial/FAILED: pushOk=%d adjOk=%d", (int)ok1, (int)ok2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 30: QuadtreeQueryOpt (Retail-1.12 VA 0x00996AD0, bit-exact)
+//   Replaces recursive PartitionManager::quadtreeQuery (__thiscall, ret 0x2C,
+//   11 stack args) with an iterative DFS stack (reverse push Q3..Q0 for exact
+//   Q0->Q1->Q2->Q3 order), hoisted mode dispatch, exact 80-bit x87 inline
+//   distance for distFn == 0x00994690, exact SSE Mode 2 AABB/dist, and
+//   hint-only software prefetch of entry->next.
+// ---------------------------------------------------------------------------
+struct QuadQueryParams {
+    const float* center;     // +0x00 (NULL => Mode 2 AABB)
+    float        maxDistSq;  // +0x04
+    float        radius;     // +0x08 (3rd float arg to distFn)
+    const float* aabb;       // +0x0C (aabb[0], aabb[1], aabb[3], aabb[4])
+    DWORD        modeIdx;    // +0x10 (unused in 0x00996AD0)
+    DWORD        distFn;     // +0x14 (__cdecl float(const float*, void*, float), returns in ST(0))
+    void*        filter;     // +0x18 (NULL or filter chain head)
+};
+
+struct QuadStackFrame {
+    BYTE* node;
+    DWORD stride;
+    int   originX;
+    int   originY;
+    int   cellSize;
+};
+
+static __forceinline BYTE QuadMode0DistCheck(
+    const float* pos, const float* center, float maxDistSq, float* outDist32)
+{
+    BYTE accept;
+    __asm {
+        mov    eax, pos
+        mov    ecx, center
+        mov    edx, outDist32
+        fld    dword ptr [eax]
+        fsub   dword ptr [ecx]
+        fld    dword ptr [eax + 4]
+        fsub   dword ptr [ecx + 4]
+        fmul   st(0), st(0)
+        fld    st(1)
+        fmulp  st(2), st(0)
+        faddp  st(1), st(0)
+        fst    dword ptr [edx]
+        fld    dword ptr [maxDistSq]
+        fxch   st(1)
+        fcomip st(0), st(1)
+        fstp   st(0)
+        setbe  al
+        mov    accept, al
+    }
+    return accept;
+}
+
+static __forceinline BYTE QuadMode1DistCheck(
+    DWORD distFn, const float* center, void* pdata, float radius, float maxDistSq, float* outDist32)
+{
+    BYTE accept;
+    __asm {
+        fld    dword ptr [radius]
+        mov    eax, pdata
+        mov    ecx, center
+        mov    edx, distFn
+        sub    esp, 4
+        fstp   dword ptr [esp]
+        push   eax
+        push   ecx
+        call   edx
+        add    esp, 0Ch
+        mov    edx, outDist32
+        fst    dword ptr [edx]
+        fld    dword ptr [maxDistSq]
+        fxch   st(1)
+        fcomip st(0), st(1)
+        fstp   st(0)
+        setbe  al
+        mov    accept, al
+    }
+    return accept;
+}
+
+static bool g_f30InlineResultsAppend = false;
+static bool g_f30DevirtPdataGetObj   = false;
+static void* g_f30PdataGetObjFn      = NULL;
+static void* g_f30ResultsAppendFn    = NULL;
+
+static __forceinline void* QuadPdataGetObj(void* pdata, bool devirtGetObj)
+{
+    typedef void* (__thiscall *PdataGetObjFn)(void* pdata);
+    void* fn = (*(void***)pdata)[2]; // vtable + 8
+    if (devirtGetObj && fn == g_f30PdataGetObjFn) {
+        return (void*)((BYTE*)pdata - 0x6C);
+    }
+    return ((PdataGetObjFn)fn)(pdata);
+}
+
+static __forceinline void QuadResultsAppend(void* results, void* obj, float dist32, bool inlineAppend)
+{
+    typedef void (__thiscall *ResultsAppendFn)(void* results, void* obj, float dist);
+    if (inlineAppend) {
+        DWORD* vec = *(DWORD**)results;
+        DWORD  end = vec[1];
+        DWORD  cap = vec[2];
+        if (end < cap && end != 0) {
+            vec[1] = end + 8u;
+            *(void**)(uintptr_t)end = obj;
+            DWORD distBits;
+            memcpy(&distBits, &dist32, sizeof(DWORD));
+            *(DWORD*)(uintptr_t)(end + 4u) = distBits;
+            vec[4] = vec[0];
+            return;
+        }
+    }
+    ((ResultsAppendFn)g_f30ResultsAppendFn)(results, obj, dist32);
+}
+
+static void QuadtreeQueryImpl(
+    void* results, BYTE* rootNode, DWORD rootStride,
+    int minX, int minY, int maxX, int maxY,
+    int rootOriginX, int rootOriginY, int rootCellSize,
+    const QuadQueryParams* q)
+{
+    typedef BYTE (__thiscall *FilterChainPassFn)(void* filter, void* obj);
+
+    const Phase5Addrs* const p5     = g_addr->p5;
+    const FilterChainPassFn filterPassFn = (FilterChainPassFn)(uintptr_t)p5->quadFilterChainPassVA;
+    const float* const center       = q->center;
+    const float        maxDistSq    = q->maxDistSq;
+    const float        radius       = q->radius;
+    const float* const aabb         = q->aabb;
+    const DWORD        distFn       = q->distFn;
+    void* const        filter       = q->filter;
+    const bool         inlineAppend = g_f30InlineResultsAppend;
+    const bool         devirtGetObj = g_f30DevirtPdataGetObj;
+
+    const int mode = (center == NULL) ? 2 : ((distFn == p5->quadDefaultDistFnVA) ? 0 : 1);
+
+    float aabbMinX = 0.0f, aabbMinY = 0.0f, aabbMaxX = 0.0f, aabbMaxY = 0.0f;
+    float aabbCx = 0.0f, aabbCy = 0.0f;
+    if (mode == 2 && aabb != NULL) {
+        aabbMinX = aabb[0];
+        aabbMinY = aabb[1];
+        aabbMaxX = aabb[3];
+        aabbMaxY = aabb[4];
+        __m128 vHalf = _mm_set_ss(0.5f);
+        aabbCx = _mm_cvtss_f32(_mm_mul_ss(_mm_add_ss(_mm_load_ss(&aabbMaxX), _mm_load_ss(&aabbMinX)), vHalf));
+        aabbCy = _mm_cvtss_f32(_mm_mul_ss(_mm_add_ss(_mm_load_ss(&aabbMaxY), _mm_load_ss(&aabbMinY)), vHalf));
+    }
+
+    QuadStackFrame stack[64];
+    int sp = 0;
+    stack[sp].node     = rootNode;
+    stack[sp].stride   = rootStride;
+    stack[sp].originX  = rootOriginX;
+    stack[sp].originY  = rootOriginY;
+    stack[sp].cellSize = rootCellSize;
+    sp++;
+
+    while (sp > 0) {
+        sp--;
+        BYTE* const curNode     = stack[sp].node;
+        const DWORD curStride   = stack[sp].stride;
+        const int   curOriginX  = stack[sp].originX;
+        const int   curOriginY  = stack[sp].originY;
+        const int   curCellSize = stack[sp].cellSize;
+
+        BYTE* entry = *(BYTE**)(curNode + 4);
+        if (entry != NULL) {
+            if (mode == 0) {
+                if (*(BYTE**)(entry + 0x14) == NULL) {
+                    void* pdata = *(void**)(entry + 4);
+                    const float* pos = *(const float**)((const BYTE*)pdata + 4);
+                    float dist32;
+                    if (QuadMode0DistCheck(pos, center, maxDistSq, &dist32)) {
+                        void* pdata2 = *(void**)(entry + 4);
+                        void* obj = QuadPdataGetObj(pdata2, devirtGetObj);
+                        if (obj != NULL) {
+                            if (filter == NULL || filterPassFn(filter, obj)) {
+                                QuadResultsAppend(results, obj, dist32, inlineAppend);
+                            }
+                        }
+                    }
+                } else {
+                    while (entry != NULL) {
+                        BYTE* batchEntry[16];
+                        int n = 0;
+                        BYTE* cur = entry;
+                        while (cur != NULL && n < 16) {
+                            batchEntry[n] = cur;
+                            BYTE* pd = *(BYTE**)(cur + 4);
+                            if (pd != NULL) {
+                                _mm_prefetch((const char*)pd, _MM_HINT_T0);
+                                _mm_prefetch((const char*)(pd + 4), _MM_HINT_T0);
+                            }
+                            cur = *(BYTE**)(cur + 0x14);
+                            n++;
+                        }
+                        for (int i = 0; i < n; ++i) {
+                            BYTE* pd = *(BYTE**)(batchEntry[i] + 4);
+                            if (pd != NULL) {
+                                const float* posHint = *(const float**)(pd + 4);
+                                if (posHint != NULL) {
+                                    _mm_prefetch((const char*)posHint, _MM_HINT_T0);
+                                }
+                            }
+                        }
+                        for (int i = 0; i < n && entry != NULL; ++i) {
+                            void* pdata = *(void**)(entry + 4);
+                            const float* pos = *(const float**)((const BYTE*)pdata + 4);
+                            float dist32;
+                            if (QuadMode0DistCheck(pos, center, maxDistSq, &dist32)) {
+                                void* pdata2 = *(void**)(entry + 4);
+                                void* obj = QuadPdataGetObj(pdata2, devirtGetObj);
+                                if (obj != NULL) {
+                                    if (filter == NULL || filterPassFn(filter, obj)) {
+                                        QuadResultsAppend(results, obj, dist32, inlineAppend);
+                                    }
+                                }
+                            }
+                            entry = *(BYTE**)(entry + 0x14);
+                        }
+                    }
+                }
+            } else if (mode == 1) {
+                if (*(BYTE**)(entry + 0x14) == NULL) {
+                    void* pdata = *(void**)(entry + 4);
+                    float dist32;
+                    if (QuadMode1DistCheck(distFn, center, pdata, radius, maxDistSq, &dist32)) {
+                        void* pdata2 = *(void**)(entry + 4);
+                        void* obj = QuadPdataGetObj(pdata2, devirtGetObj);
+                        if (obj != NULL) {
+                            if (filter == NULL || filterPassFn(filter, obj)) {
+                                QuadResultsAppend(results, obj, dist32, inlineAppend);
+                            }
+                        }
+                    }
+                } else {
+                    while (entry != NULL) {
+                        int n = 0;
+                        BYTE* cur = entry;
+                        while (cur != NULL && n < 16) {
+                            BYTE* pd = *(BYTE**)(cur + 4);
+                            if (pd != NULL) {
+                                _mm_prefetch((const char*)pd, _MM_HINT_T0);
+                                _mm_prefetch((const char*)(pd + 4), _MM_HINT_T0);
+                            }
+                            cur = *(BYTE**)(cur + 0x14);
+                            n++;
+                        }
+                        for (int i = 0; i < n && entry != NULL; ++i) {
+                            void* pdata = *(void**)(entry + 4);
+                            float dist32;
+                            if (QuadMode1DistCheck(distFn, center, pdata, radius, maxDistSq, &dist32)) {
+                                void* pdata2 = *(void**)(entry + 4);
+                                void* obj = QuadPdataGetObj(pdata2, devirtGetObj);
+                                if (obj != NULL) {
+                                    if (filter == NULL || filterPassFn(filter, obj)) {
+                                        QuadResultsAppend(results, obj, dist32, inlineAppend);
+                                    }
+                                }
+                            }
+                            entry = *(BYTE**)(entry + 0x14);
+                        }
+                    }
+                }
+            } else {
+                if (*(BYTE**)(entry + 0x14) == NULL) {
+                    void* pdata = *(void**)(entry + 4);
+                    const float* pos = *(const float**)((const BYTE*)pdata + 4);
+                    __m128 vPx = _mm_load_ss(&pos[0]);
+                    if (!_mm_comigt_ss(_mm_load_ss(&aabbMinX), vPx) &&
+                        !_mm_comigt_ss(vPx, _mm_load_ss(&aabbMaxX))) {
+                        __m128 vPy = _mm_load_ss(&pos[1]);
+                        if (!_mm_comigt_ss(_mm_load_ss(&aabbMinY), vPy) &&
+                            !_mm_comigt_ss(vPy, _mm_load_ss(&aabbMaxY))) {
+                            __m128 vDx = _mm_sub_ss(vPx, _mm_load_ss(&aabbCx));
+                            __m128 vDy = _mm_sub_ss(vPy, _mm_load_ss(&aabbCy));
+                            float dist32 = _mm_cvtss_f32(_mm_add_ss(_mm_mul_ss(vDx, vDx), _mm_mul_ss(vDy, vDy)));
+                            void* pdata2 = *(void**)(entry + 4);
+                            void* obj = QuadPdataGetObj(pdata2, devirtGetObj);
+                            if (obj != NULL) {
+                                if (filter == NULL || filterPassFn(filter, obj)) {
+                                    QuadResultsAppend(results, obj, dist32, inlineAppend);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    while (entry != NULL) {
+                        BYTE* batchEntry[16];
+                        int n = 0;
+                        BYTE* cur = entry;
+                        while (cur != NULL && n < 16) {
+                            batchEntry[n] = cur;
+                            BYTE* pd = *(BYTE**)(cur + 4);
+                            if (pd != NULL) {
+                                _mm_prefetch((const char*)pd, _MM_HINT_T0);
+                                _mm_prefetch((const char*)(pd + 4), _MM_HINT_T0);
+                            }
+                            cur = *(BYTE**)(cur + 0x14);
+                            n++;
+                        }
+                        for (int i = 0; i < n; ++i) {
+                            BYTE* pd = *(BYTE**)(batchEntry[i] + 4);
+                            if (pd != NULL) {
+                                const float* posHint = *(const float**)(pd + 4);
+                                if (posHint != NULL) {
+                                    _mm_prefetch((const char*)posHint, _MM_HINT_T0);
+                                }
+                            }
+                        }
+                        for (int i = 0; i < n && entry != NULL; ++i) {
+                            void* pdata = *(void**)(entry + 4);
+                            const float* pos = *(const float**)((const BYTE*)pdata + 4);
+                            __m128 vPx = _mm_load_ss(&pos[0]);
+                            if (!_mm_comigt_ss(_mm_load_ss(&aabbMinX), vPx) &&
+                                !_mm_comigt_ss(vPx, _mm_load_ss(&aabbMaxX))) {
+                                __m128 vPy = _mm_load_ss(&pos[1]);
+                                if (!_mm_comigt_ss(_mm_load_ss(&aabbMinY), vPy) &&
+                                    !_mm_comigt_ss(vPy, _mm_load_ss(&aabbMaxY))) {
+                                    __m128 vDx = _mm_sub_ss(vPx, _mm_load_ss(&aabbCx));
+                                    __m128 vDy = _mm_sub_ss(vPy, _mm_load_ss(&aabbCy));
+                                    float dist32 = _mm_cvtss_f32(_mm_add_ss(_mm_mul_ss(vDx, vDx), _mm_mul_ss(vDy, vDy)));
+                                    void* pdata2 = *(void**)(entry + 4);
+                                    void* obj = QuadPdataGetObj(pdata2, devirtGetObj);
+                                    if (obj != NULL) {
+                                        if (filter == NULL || filterPassFn(filter, obj)) {
+                                            QuadResultsAppend(results, obj, dist32, inlineAppend);
+                                        }
+                                    }
+                                }
+                            }
+                            entry = *(BYTE**)(entry + 0x14);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (*(DWORD*)curNode != 0) {
+            const int   half        = curCellSize / 2;
+            const int   midX        = curOriginX + half;
+            const int   midY        = curOriginY + half;
+            const DWORD childStride = curStride >> 2;
+            BYTE* const base        = curNode + 8;
+
+            if (sp <= 60) {
+                // Reverse push Q3 -> Q2 -> Q1 -> Q0 so LIFO pop visits Q0 -> Q1 -> Q2 -> Q3
+                if (maxY >= midY) {
+                    if (maxX >= midX) {
+                        stack[sp].node     = base + curStride * 24u;
+                        stack[sp].stride   = childStride;
+                        stack[sp].originX  = midX;
+                        stack[sp].originY  = midY;
+                        stack[sp].cellSize = half;
+                        sp++;
+                    }
+                    if (minX < midX) {
+                        stack[sp].node     = base + curStride * 16u;
+                        stack[sp].stride   = childStride;
+                        stack[sp].originX  = curOriginX;
+                        stack[sp].originY  = midY;
+                        stack[sp].cellSize = half;
+                        sp++;
+                    }
+                }
+                if (minY < midY) {
+                    if (maxX >= midX) {
+                        stack[sp].node     = base + curStride * 8u;
+                        stack[sp].stride   = childStride;
+                        stack[sp].originX  = midX;
+                        stack[sp].originY  = curOriginY;
+                        stack[sp].cellSize = half;
+                        sp++;
+                    }
+                    if (minX < midX) {
+                        stack[sp].node     = base;
+                        stack[sp].stride   = childStride;
+                        stack[sp].originX  = curOriginX;
+                        stack[sp].originY  = curOriginY;
+                        stack[sp].cellSize = half;
+                        sp++;
+                    }
+                }
+            } else {
+                // Defensive recursive fallback (unreachable on legal level <= 11 trees)
+                if (minY < midY) {
+                    if (minX < midX) {
+                        QuadtreeQueryImpl(results, base, childStride, minX, minY, maxX, maxY, curOriginX, curOriginY, half, q);
+                    }
+                    if (maxX >= midX) {
+                        QuadtreeQueryImpl(results, base + curStride * 8u, childStride, minX, minY, maxX, maxY, midX, curOriginY, half, q);
+                    }
+                }
+                if (maxY >= midY) {
+                    if (minX < midX) {
+                        QuadtreeQueryImpl(results, base + curStride * 16u, childStride, minX, minY, maxX, maxY, curOriginX, midY, half, q);
+                    }
+                    if (maxX >= midX) {
+                        QuadtreeQueryImpl(results, base + curStride * 24u, childStride, minX, minY, maxX, maxY, midX, midY, half, q);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void __fastcall QuadtreeQueryDetour(
+    void* /*thisPtr*/, DWORD /*edxUnused*/,
+    void* results, BYTE* node, DWORD stride,
+    int minX, int minY, int maxX, int maxY,
+    int originX, int originY, int cellSize,
+    const QuadQueryParams* q)
+{
+    QuadtreeQueryImpl(results, node, stride, minX, minY, maxX, maxY, originX, originY, cellSize, q);
+}
+
+static __forceinline bool CheckRel32Target(const BYTE* callSite, const BYTE* expectedTarget)
+{
+    if (callSite[0] != 0xE8 && callSite[0] != 0xE9) return false;
+    INT32 rel = 0;
+    memcpy(&rel, callSite + 1, 4);
+    return (const BYTE*)((uintptr_t)(callSite + 5) + (intptr_t)rel) == expectedTarget;
+}
+
+static void InstallQuadtreeQueryOpt(BYTE* exe)
+{
+    if (!g_addr->p5 || g_peStamp != g_addr->timeDateStamp || !g_addr->p5->quadtreeQueryRva) return;
+    const Phase5Addrs* p5 = g_addr->p5;
+    BYTE* pFn     = exe + p5->quadtreeQueryRva;
+    BYTE* pAppend = exe + p5->quadResultsAppendRva; // 104 bytes
+    BYTE* pGetObj = exe + p5->quadPdataGetObjRva;   // 4 bytes: lea eax,[ecx-0x6C]; ret
+    static const BYTE expPrologue[20] = {
+        0x51, 0x53, 0x8B, 0x5C, 0x24, 0x10, 0x55, 0x8B, 0x6C, 0x24,
+        0x34, 0x56, 0x8B, 0x74, 0x24, 0x3C, 0x57, 0x8B, 0x7C, 0x24
+    };
+    static const BYTE expResultsAppend104[104] = {
+        0x83, 0xEC, 0x08, 0x56, 0x33, 0xC0, 0x8B, 0xF1, 0x8B, 0x0E, 0x57, 0x8B,
+        0xD0, 0x8B, 0xF8, 0x8B, 0x41, 0x04, 0x3B, 0x41, 0x08, 0x89, 0x54, 0x24,
+        0x08, 0x89, 0x7C, 0x24, 0x0C, 0x73, 0x13, 0x85, 0xC0, 0x53, 0x8D, 0x58,
+        0x08, 0x89, 0x59, 0x04, 0x5B, 0x74, 0x12, 0x89, 0x10, 0x89, 0x78, 0x04,
+        0xEB, 0x0B, 0x8D, 0x54, 0x24, 0x08, 0x52, 0x50, 0xE8, 0x93, 0xE2, 0xB4,
+        0xFF, 0x8B, 0x06, 0x8B, 0x48, 0x04, 0x8B, 0x54, 0x24, 0x14, 0xF3, 0x0F,
+        0x10, 0x44, 0x24, 0x18, 0x89, 0x51, 0xF8, 0x8B, 0x06, 0x8B, 0x48, 0x04,
+        0xF3, 0x0F, 0x11, 0x41, 0xFC, 0x8B, 0x36, 0x8B, 0x16, 0x5F, 0x89, 0x56,
+        0x10, 0x5E, 0x83, 0xC4, 0x08, 0xC2, 0x08, 0x00
+    };
+    static const BYTE expPdataGetObj4[4] = { 0x8D, 0x41, 0x94, 0xC3 };
+
+    if (!RangeReadable((DWORD)(uintptr_t)pFn, 0x260) || memcmp(pFn, expPrologue, sizeof(expPrologue)) != 0) {
+        Log("Feature30 SKIP: QuadtreeQueryOpt signature mismatch @ %p", pFn);
+        return;
+    }
+    g_f30PdataGetObjFn       = (void*)pGetObj;
+    g_f30ResultsAppendFn     = (void*)pAppend;
+    // Skip only the 4-byte rel32 of the vector-growth call at +57..+60 (opcode 0xE8 at +56 is checked)
+    g_f30InlineResultsAppend = RangeReadable((DWORD)(uintptr_t)pAppend, sizeof(expResultsAppend104)) &&
+                               memcmp(pAppend, expResultsAppend104, 57) == 0 &&
+                               memcmp(pAppend + 61, expResultsAppend104 + 61, sizeof(expResultsAppend104) - 61) == 0;
+    g_f30DevirtPdataGetObj   = RangeReadable((DWORD)(uintptr_t)pGetObj, sizeof(expPdataGetObj4)) &&
+                               memcmp(pGetObj, expPdataGetObj4, sizeof(expPdataGetObj4)) == 0;
+
+    if (InstallRawJmp(pFn, (void*)&QuadtreeQueryDetour, 6)) {
+        Log("Feature30 installed: QuadtreeQueryOpt v2 (batched-16 live-link + devirt=%d + inlineAppend=%d) @ %p",
+            g_f30DevirtPdataGetObj ? 1 : 0, g_f30InlineResultsAppend ? 1 : 0, pFn);
+    } else {
+        g_f30InlineResultsAppend = false;
+        g_f30DevirtPdataGetObj   = false;
+        Log("Feature30 FAILED: QuadtreeQueryOpt @ %p", pFn);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 31: WeaponTargetScanOpt v2 (Retail-1.12 VA 0x006F7D90, bit-exact)
+//   Guarded devirtualization of [vtable+0x10] (0x00723E10 -> [slot+0xC4],
+//   0x008805C0 -> NULL, exact fallback for any other target), next-slot
+//   prefetch, and side-effect-free early-outs from 0x00829810 -> 0x00829640
+//   (including all-zero tracker IDs (id24|id88|d28)==0, A0!=0 && id24==0,
+//   and dead owner[0x471]&1).
+// ---------------------------------------------------------------------------
+typedef void* (__fastcall *PFN_ThisRetPtr)(void* self, void* edx);
+
+static PFN_ThisRetPtr g_f31TrackerGetTargetFn = NULL;
+static void*          g_f31WeaponScanFn       = NULL;
+static void*          g_f31GetC4Fn            = NULL;
+static void*          g_f31RetNullFn          = NULL;
+
+static __forceinline void* FastGetTrackerTarget(BYTE* tracker)
+{
+    DWORD id24 = *(DWORD*)(tracker + 0x24);
+    DWORD id88 = *(DWORD*)(tracker + 0x88);
+    DWORD d28  = *(DWORD*)(tracker + 0x28);
+    if ((id24 | id88 | d28) == 0) return NULL;
+    if (tracker[0xA0] != 0 && id24 == 0) return NULL;
+    BYTE* owner = *(BYTE**)(tracker + 0x80);
+    if (owner[0x471] & 1) return NULL;
+    return g_f31TrackerGetTargetFn(tracker, NULL);
+}
+
+static bool VerifyTrackerEarlyOutSignatures(BYTE* exe)
+{
+    const Phase5Addrs* p5 = g_addr->p5;
+    if (!p5 || !p5->trackerGetTargetRva || !p5->trackerInnerRva ||
+        !p5->trackerFA70Rva || !p5->tracker66D0Rva) return false;
+
+    BYTE* p810   = exe + p5->trackerGetTargetRva;
+    BYTE* p881   = p810 + 0x71;
+    BYTE* p640   = exe + p5->trackerInnerRva;
+    BYTE* p664   = p640 + 0x24;
+    BYTE* p681   = p640 + 0x41;
+    BYTE* p6CD   = p640 + 0x8D;
+    BYTE* p724   = p640 + 0xE4;
+    BYTE* p73F   = p640 + 0xFF;
+    BYTE* pFA70  = exe + p5->trackerFA70Rva;
+    BYTE* pFAEC  = pFA70 + 0x7C;
+    BYTE* p66D0  = exe + p5->tracker66D0Rva;
+    BYTE* p685E  = p66D0 + 0x18E;
+    BYTE* p699D  = p66D0 + 0x2CD;
+
+    static const BYTE exp810[18] = {
+        0x83, 0xEC, 0x0C, 0x53, 0x56, 0x8B, 0xF1, 0xE8, 0x24, 0xFE, 0xFF, 0xFF,
+        0x8B, 0xD8, 0x85, 0xDB, 0x74, 0x5F
+    };
+    static const BYTE exp881[6] = {
+        0x5E, 0x5B, 0x83, 0xC4, 0x0C, 0xC3
+    };
+    static const BYTE exp640[36] = {
+        0x83, 0xEC, 0x0C, 0x56, 0x57, 0x8B, 0xF9, 0x8B, 0x87, 0x80, 0x00, 0x00,
+        0x00, 0xF6, 0x80, 0x71, 0x04, 0x00, 0x00, 0x01, 0x0F, 0x85, 0xE5, 0x00,
+        0x00, 0x00, 0x80, 0xBF, 0xA0, 0x00, 0x00, 0x00, 0x00, 0x53, 0x75, 0x69
+    };
+    static const BYTE exp664[29] = {
+        0xE8, 0x07, 0x64, 0xFF, 0xFF, 0x85, 0xC0, 0x75, 0x14, 0x6A, 0x01, 0x8B,
+        0xCF, 0xE8, 0x5A, 0xD0, 0xFF, 0xFF, 0x85, 0xC0, 0x74, 0x07, 0x8B, 0xF0,
+        0xE9, 0xA5, 0x00, 0x00, 0x00
+    };
+    static const BYTE exp681[23] = {
+        0x8B, 0x47, 0x24, 0x8B, 0x35, 0xE4, 0x8C, 0xCD, 0x00, 0x33, 0xDB, 0x85,
+        0xC0, 0x89, 0x44, 0x24, 0x0C, 0x0F, 0x84, 0x8C, 0x00, 0x00, 0x00
+    };
+    static const BYTE exp6CD[19] = {
+        0x8B, 0x47, 0x24, 0x8B, 0x35, 0xE4, 0x8C, 0xCD, 0x00, 0x33, 0xDB, 0x85,
+        0xC0, 0x89, 0x44, 0x24, 0x0C, 0x74, 0x44
+    };
+    static const BYTE exp724[7] = {
+        0x8B, 0xF3, 0x85, 0xF6, 0x5B, 0x74, 0x14
+    };
+    static const BYTE exp73F[8] = {
+        0x5F, 0x33, 0xC0, 0x5E, 0x83, 0xC4, 0x0C, 0xC3
+    };
+    static const BYTE expFA70[16] = {
+        0x83, 0xEC, 0x0C, 0x53, 0x8B, 0xD9, 0x8B, 0x83, 0x88, 0x00, 0x00, 0x00,
+        0x85, 0xC0, 0x74, 0x6C
+    };
+    static const BYTE expFAEC[8] = {
+        0x8B, 0x43, 0x70, 0x5B, 0x83, 0xC4, 0x0C, 0xC3
+    };
+    static const BYTE exp66D0[45] = {
+        0x83, 0xEC, 0x08, 0x53, 0x55, 0x56, 0x33, 0xED, 0x80, 0x7C, 0x24, 0x18,
+        0x00, 0x57, 0x8B, 0xD9, 0x0F, 0x84, 0xC4, 0x01, 0x00, 0x00, 0x39, 0x6B,
+        0x28, 0x0F, 0x85, 0x6F, 0x01, 0x00, 0x00, 0x8B, 0x83, 0x88, 0x00, 0x00,
+        0x00, 0x85, 0xC0, 0x0F, 0x84, 0x61, 0x01, 0x00, 0x00
+    };
+    static const BYTE exp685E[11] = {
+        0x8B, 0x43, 0x28, 0x85, 0xC0, 0x0F, 0x84, 0x34, 0x01, 0x00, 0x00
+    };
+    static const BYTE exp699D[12] = {
+        0x5F, 0x5E, 0x8B, 0xC5, 0x5D, 0x5B, 0x83, 0xC4, 0x08, 0xC2, 0x04, 0x00
+    };
+
+    const DWORD glVA = g_addr->theGameLogicVA;
+    bool ok =
+        RangeReadable((DWORD)(uintptr_t)p810,  sizeof(exp810))  && memcmp(p810,  exp810,  sizeof(exp810))  == 0 &&
+        RangeReadable((DWORD)(uintptr_t)p881,  sizeof(exp881))  && memcmp(p881,  exp881,  sizeof(exp881))  == 0 &&
+        RangeReadable((DWORD)(uintptr_t)p640,  sizeof(exp640))  && memcmp(p640,  exp640,  sizeof(exp640))  == 0 &&
+        RangeReadable((DWORD)(uintptr_t)p664,  sizeof(exp664))  &&
+            CheckRel32Target(p664, pFA70) &&
+            memcmp(p664 + 5, exp664 + 5, 8) == 0 &&
+            CheckRel32Target(p664 + 13, p66D0) &&
+            memcmp(p664 + 18, exp664 + 18, sizeof(exp664) - 18) == 0 &&
+        RangeReadable((DWORD)(uintptr_t)p681,  sizeof(exp681))  &&
+            memcmp(p681, exp681, 5) == 0 && *(const DWORD*)(p681 + 5) == glVA &&
+            memcmp(p681 + 9, exp681 + 9, sizeof(exp681) - 9) == 0 &&
+        RangeReadable((DWORD)(uintptr_t)p6CD,  sizeof(exp6CD))  &&
+            memcmp(p6CD, exp6CD, 5) == 0 && *(const DWORD*)(p6CD + 5) == glVA &&
+            memcmp(p6CD + 9, exp6CD + 9, sizeof(exp6CD) - 9) == 0 &&
+        RangeReadable((DWORD)(uintptr_t)p724,  sizeof(exp724))  && memcmp(p724,  exp724,  sizeof(exp724))  == 0 &&
+        RangeReadable((DWORD)(uintptr_t)p73F,  sizeof(exp73F))  && memcmp(p73F,  exp73F,  sizeof(exp73F))  == 0 &&
+        RangeReadable((DWORD)(uintptr_t)pFA70, sizeof(expFA70)) && memcmp(pFA70, expFA70, sizeof(expFA70)) == 0 &&
+        RangeReadable((DWORD)(uintptr_t)pFAEC, sizeof(expFAEC)) && memcmp(pFAEC, expFAEC, sizeof(expFAEC)) == 0 &&
+        RangeReadable((DWORD)(uintptr_t)p66D0, sizeof(exp66D0)) && memcmp(p66D0, exp66D0, sizeof(exp66D0)) == 0 &&
+        RangeReadable((DWORD)(uintptr_t)p685E, sizeof(exp685E)) && memcmp(p685E, exp685E, sizeof(exp685E)) == 0 &&
+        RangeReadable((DWORD)(uintptr_t)p699D, sizeof(exp699D)) && memcmp(p699D, exp699D, sizeof(exp699D)) == 0;
+    if (ok) {
+        g_f31TrackerGetTargetFn = (PFN_ThisRetPtr)p810;
+    }
+    return ok;
+}
+
+static __forceinline void* WeaponTargetScanBody(void* self)
+{
+    void** it  = *(void***)((BYTE*)self + 0x24);
+    void** end = *(void***)((BYTE*)self + 0x28);
+    void* const fnGetC4   = g_f31GetC4Fn;
+    void* const fnRetNull = g_f31RetNullFn;
+    while (it != end) {
+        if (it + 1 < end) {
+            _mm_prefetch((const char*)it[1], _MM_HINT_T0);
+        }
+        void* slot = *it;
+        void* fn = (*(void***)slot)[4]; // vtable + 0x10
+        void* weapon;
+        if (fn == fnGetC4) {
+            weapon = *(void**)((BYTE*)slot + 0xC4);
+        } else if (fn == fnRetNull) {
+            ++it;
+            continue;
+        } else {
+            weapon = ((PFN_ThisRetPtr)fn)(slot, NULL);
+        }
+        if (weapon) {
+            BYTE* tracker = *(BYTE**)((BYTE*)weapon + 0x90);
+            if (tracker) {
+                void* res = FastGetTrackerTarget(tracker);
+                if (res) return res;
+            }
+        }
+        ++it;
+    }
+    return NULL;
+}
+
+static void* __fastcall WeaponTargetScanDetour(void* self, void* /*edx*/)
+{
+    return WeaponTargetScanBody(self);
+}
+
+static bool g_f31Installed = false;
+
+static const BYTE kExpWeaponTargetScan62[62] = {
+    0x56, 0x8B, 0x71, 0x24, 0x57, 0x8B, 0x79, 0x28, 0x3B, 0xF7, 0x74, 0x2D,
+    0x8D, 0x64, 0x24, 0x00, 0x8B, 0x0E, 0x8B, 0x01, 0x8B, 0x50, 0x10, 0xFF,
+    0xD2, 0x85, 0xC0, 0x74, 0x15, 0x8B, 0x80, 0x90, 0x00, 0x00, 0x00, 0x85,
+    0xC0, 0x74, 0x0B, 0x8B, 0xC8, 0xE8, 0x52, 0x1A, 0x13, 0x00, 0x85, 0xC0,
+    0x75, 0x09, 0x83, 0xC6, 0x04, 0x3B, 0xF7, 0x75, 0xD7, 0x33, 0xC0, 0x5F,
+    0x5E, 0xC3
+};
+
+static bool CheckWeaponTargetScan62(const BYTE* pFn, const BYTE* expectedTrackerFn)
+{
+    return RangeReadable((DWORD)(uintptr_t)pFn, sizeof(kExpWeaponTargetScan62)) &&
+           memcmp(pFn, kExpWeaponTargetScan62, 41) == 0 &&
+           CheckRel32Target(pFn + 41, expectedTrackerFn) &&
+           memcmp(pFn + 46, kExpWeaponTargetScan62 + 46, sizeof(kExpWeaponTargetScan62) - 46) == 0;
+}
+
+static void InstallWeaponTargetScanOpt(BYTE* exe)
+{
+    if (!g_addr->p5 || g_peStamp != g_addr->timeDateStamp || !g_addr->p5->weaponTargetScanRva) return;
+    const Phase5Addrs* p5 = g_addr->p5;
+    BYTE* pFn      = exe + p5->weaponTargetScanRva;
+    BYTE* pGetC4   = exe + p5->weaponSlotGetC4Rva;
+    BYTE* pRetNull = exe + p5->weaponSlotRetNullRva;
+    BYTE* pTrk810  = exe + p5->trackerGetTargetRva;
+
+    static const BYTE expGetC4[7] = {
+        0x8B, 0x81, 0xC4, 0x00, 0x00, 0x00, 0xC3
+    };
+    static const BYTE expRetNull[3] = {
+        0x33, 0xC0, 0xC3
+    };
+
+    if (!CheckWeaponTargetScan62(pFn, pTrk810) ||
+        !RangeReadable((DWORD)(uintptr_t)pGetC4, sizeof(expGetC4)) || memcmp(pGetC4, expGetC4, sizeof(expGetC4)) != 0 ||
+        !RangeReadable((DWORD)(uintptr_t)pRetNull, sizeof(expRetNull)) || memcmp(pRetNull, expRetNull, sizeof(expRetNull)) != 0 ||
+        !VerifyTrackerEarlyOutSignatures(exe)) {
+        Log("Feature31 SKIP: WeaponTargetScanOpt signature mismatch @ %p", pFn);
+        return;
+    }
+    g_f31WeaponScanFn = (void*)pFn;
+    g_f31GetC4Fn      = (void*)pGetC4;
+    g_f31RetNullFn    = (void*)pRetNull;
+    if (InstallRawJmp(pFn, (void*)&WeaponTargetScanDetour, 5)) {
+        g_f31Installed = true;
+        Log("Feature31 installed: WeaponTargetScanOpt v2 (devirt + prefetch + all-zero early-out) @ %p", pFn);
+    } else {
+        Log("Feature31 FAILED: WeaponTargetScanOpt @ %p", pFn);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 32: AllyAssistTargetOpt (Retail-1.12 VA 0x006FC780 & 0x00837BA4)
+//   1) Hooks Object::getCurrentVictim (0x006FC780) with dead-check + fast
+//      tracker early-out + empty weapon-slot early-out (honors F31 switch
+//      by calling 0x006F7D90 on non-empty ws).
+//   2) Replaces ally-assist candidate pre-filter loop body (0x00837BA4..0x837BDC)
+//      with a single __fastcall helper that hoists ai_tt[0x9C] != 0 before
+//      victim lookup (zero XferCRC/logic side effects) and skips redundant
+//      0x6DDC10/0x6FC780/0x829810 calls.
+//   3) Corona Mod (RA3LuaBridge.dll) compatibility: relaxes only the 4-byte
+//      rel32 of `call 0x826310` at 0x837BE8 (exp837BDD[12..15]) while keeping
+//      the 0xE8 opcode, surrounding bytes, and executable-page target check.
+// ---------------------------------------------------------------------------
+static __declspec(noinline) void* __fastcall HookedObjGetCurrentVictim(void* obj, void* /*edx*/)
+{
+    if (((BYTE*)obj)[0x471] & 1) return NULL;
+    BYTE* ai = *(BYTE**)((BYTE*)obj + 0x374);
+    if (ai) {
+        BYTE* tt = *(BYTE**)(ai + 0x484);
+        if (tt) {
+            void* victim = FastGetTrackerTarget(tt);
+            if (victim) return victim;
+        }
+    }
+    BYTE* ws = *(BYTE**)((BYTE*)obj + 0x37C);
+    if (ws && *(void**)(ws + 0x24) != *(void**)(ws + 0x28)) {
+        return ((PFN_ThisRetPtr)g_f31WeaponScanFn)(ws, NULL);
+    }
+    return NULL;
+}
+
+static __declspec(noinline) void* __fastcall AllyAssistFindNextEligible(
+    void** it, void** end, void* selfOwner, void*** outIt)
+{
+    const bool  inlineWeaponScan = g_f31Installed;
+    void* const fnGetC4          = g_f31GetC4Fn;
+    for (; it != end; ++it) {
+        const size_t remain = (size_t)(end - it);
+        // 6-stage software-pipelined lookahead prefetch (strictly bounds + NULL guarded;
+        // prefetched values are never used for logic decisions or reused across iterations).
+        if (remain > 8) {
+            BYTE* m8 = (BYTE*)it[8];
+            if (m8) {
+                _mm_prefetch((const char*)(m8 + 0x374), _MM_HINT_T0);
+                _mm_prefetch((const char*)(m8 + 0x471), _MM_HINT_T0);
+            }
+        }
+        if (remain > 6) {
+            BYTE* m6 = (BYTE*)it[6];
+            if (m6 && m6 != (BYTE*)selfOwner && !(m6[0x471] & 1)) {
+                BYTE* ai6 = *(BYTE**)(m6 + 0x374);
+                BYTE* ws6 = *(BYTE**)(m6 + 0x37C);
+                if (ai6) _mm_prefetch((const char*)(ai6 + 0x484), _MM_HINT_T0);
+                if (ws6) _mm_prefetch((const char*)(ws6 + 0x24), _MM_HINT_T0);
+            }
+        }
+        if (remain > 4) {
+            BYTE* m4 = (BYTE*)it[4];
+            if (m4 && m4 != (BYTE*)selfOwner && !(m4[0x471] & 1)) {
+                BYTE* ai4 = *(BYTE**)(m4 + 0x374);
+                if (ai4) {
+                    BYTE* tt4 = *(BYTE**)(ai4 + 0x484);
+                    if (tt4) {
+                        _mm_prefetch((const char*)(tt4 + 0x24), _MM_HINT_T0);
+                        _mm_prefetch((const char*)(tt4 + 0x80), _MM_HINT_T0);
+                        _mm_prefetch((const char*)(tt4 + 0x88), _MM_HINT_T0);
+                    }
+                }
+                BYTE* ws4 = *(BYTE**)(m4 + 0x37C);
+                if (ws4) {
+                    void** sb4 = *(void***)(ws4 + 0x24);
+                    void** se4 = *(void***)(ws4 + 0x28);
+                    if (sb4 && sb4 != se4) {
+                        _mm_prefetch((const char*)sb4, _MM_HINT_T0);
+                    }
+                }
+            }
+        }
+        if (remain > 3) {
+            BYTE* m3 = (BYTE*)it[3];
+            if (m3 && m3 != (BYTE*)selfOwner && !(m3[0x471] & 1)) {
+                BYTE* ai3 = *(BYTE**)(m3 + 0x374);
+                BYTE* tt3 = ai3 ? *(BYTE**)(ai3 + 0x484) : NULL;
+                if (tt3 && tt3[0x9C] == 0) {
+                    BYTE* ws3 = *(BYTE**)(m3 + 0x37C);
+                    if (ws3) {
+                        void** sb3 = *(void***)(ws3 + 0x24);
+                        void** se3 = *(void***)(ws3 + 0x28);
+                        if (sb3 && sb3 != se3) {
+                            BYTE* slot0_3 = (BYTE*)sb3[0];
+                            if (slot0_3) {
+                                _mm_prefetch((const char*)slot0_3, _MM_HINT_T0);
+                                _mm_prefetch((const char*)(slot0_3 + 0xC4), _MM_HINT_T0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (inlineWeaponScan && remain > 2) {
+            BYTE* m2 = (BYTE*)it[2];
+            if (m2 && m2 != (BYTE*)selfOwner && !(m2[0x471] & 1)) {
+                BYTE* ai2 = *(BYTE**)(m2 + 0x374);
+                BYTE* tt2 = ai2 ? *(BYTE**)(ai2 + 0x484) : NULL;
+                if (tt2 && tt2[0x9C] == 0) {
+                    BYTE* ws2 = *(BYTE**)(m2 + 0x37C);
+                    if (ws2) {
+                        void** sb2 = *(void***)(ws2 + 0x24);
+                        void** se2 = *(void***)(ws2 + 0x28);
+                        if (sb2 && sb2 != se2) {
+                            BYTE* slot0_2 = (BYTE*)sb2[0];
+                            if (slot0_2) {
+                                void** vt2 = *(void***)slot0_2;
+                                if (vt2 && vt2[4] == fnGetC4) {
+                                    BYTE* weapon2 = *(BYTE**)(slot0_2 + 0xC4);
+                                    if (weapon2) {
+                                        _mm_prefetch((const char*)(weapon2 + 0x90), _MM_HINT_T0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (inlineWeaponScan && remain > 1) {
+            BYTE* m1 = (BYTE*)it[1];
+            if (m1 && m1 != (BYTE*)selfOwner && !(m1[0x471] & 1)) {
+                BYTE* ai1 = *(BYTE**)(m1 + 0x374);
+                BYTE* tt1 = ai1 ? *(BYTE**)(ai1 + 0x484) : NULL;
+                if (tt1 && tt1[0x9C] == 0) {
+                    BYTE* ws1 = *(BYTE**)(m1 + 0x37C);
+                    if (ws1) {
+                        void** sb1 = *(void***)(ws1 + 0x24);
+                        void** se1 = *(void***)(ws1 + 0x28);
+                        if (sb1 && sb1 != se1) {
+                            BYTE* slot0_1 = (BYTE*)sb1[0];
+                            if (slot0_1) {
+                                void** vt1 = *(void***)slot0_1;
+                                if (vt1 && vt1[4] == fnGetC4) {
+                                    BYTE* weapon1 = *(BYTE**)(slot0_1 + 0xC4);
+                                    if (weapon1) {
+                                        BYTE* trk1 = *(BYTE**)(weapon1 + 0x90);
+                                        if (trk1) {
+                                            _mm_prefetch((const char*)(trk1 + 0x24), _MM_HINT_T0);
+                                            _mm_prefetch((const char*)(trk1 + 0x80), _MM_HINT_T0);
+                                            _mm_prefetch((const char*)(trk1 + 0x88), _MM_HINT_T0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        BYTE* m = (BYTE*)*it;
+        if (!m || m == (BYTE*)selfOwner) continue;
+        if (m[0x471] & 1) continue;
+        BYTE* ai = *(BYTE**)(m + 0x374);
+        if (!ai) continue;
+        BYTE* ai_tt = *(BYTE**)(ai + 0x484);
+        if (!ai_tt) continue;
+        if (ai_tt[0x9C] != 0) continue;
+
+        void* victim = FastGetTrackerTarget(ai_tt);
+        if (!victim) {
+            BYTE* ws = *(BYTE**)(m + 0x37C);
+            if (ws && *(void**)(ws + 0x24) != *(void**)(ws + 0x28)) {
+                victim = inlineWeaponScan ? WeaponTargetScanBody(ws)
+                                          : ((PFN_ThisRetPtr)g_f31WeaponScanFn)(ws, NULL);
+            }
+        }
+        if (!victim) continue;
+        if (((BYTE*)victim)[0x471] & 1) continue;
+        *outIt = it;
+        return victim;
+    }
+    *outIt = end;
+    return NULL;
+}
+
+static void InstallAllyAssistTargetOpt(BYTE* exe)
+{
+    if (!g_addr->p5 || g_peStamp != g_addr->timeDateStamp || !g_addr->p5->objGetVictimRva) return;
+    const Phase5Addrs* p5 = g_addr->p5;
+    BYTE* pFn62         = exe + p5->weaponTargetScanRva;
+    BYTE* pTrk810       = exe + p5->trackerGetTargetRva;
+    BYTE* pObjGetVictim = exe + p5->objGetVictimRva;
+    BYTE* pGetAiTt      = exe + p5->objGetAiTtRva;
+    BYTE* pLoop         = exe + p5->allyAssistLoopRva;
+    BYTE* pLoopAccept   = exe + p5->allyAssistAcceptRva;
+
+    static const BYTE exp6FC780[64] = {
+        0x56, 0x8B, 0xF1, 0xF6, 0x86, 0x71, 0x04, 0x00, 0x00, 0x01, 0x75, 0x30,
+        0x8B, 0x86, 0x74, 0x03, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x13, 0x8B, 0x88,
+        0x84, 0x04, 0x00, 0x00, 0x85, 0xC9, 0x74, 0x09, 0xE8, 0x6B, 0xD0, 0x12,
+        0x00, 0x85, 0xC0, 0x75, 0x15, 0x8B, 0x8E, 0x7C, 0x03, 0x00, 0x00, 0x85,
+        0xC9, 0x74, 0x09, 0xE8, 0xD8, 0xB5, 0xFF, 0xFF, 0x85, 0xC0, 0x75, 0x02,
+        0x33, 0xC0, 0x5E, 0xC3
+    };
+    static const BYTE exp6DDC10[20] = {
+        0x8B, 0x81, 0x74, 0x03, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x07, 0x8B, 0x80,
+        0x84, 0x04, 0x00, 0x00, 0xC3, 0x33, 0xC0, 0xC3
+    };
+    static const BYTE exp837BA4[57] = {
+        0x8B, 0x0F, 0x3B, 0x8E, 0x80, 0x00, 0x00, 0x00, 0x74, 0x45, 0xE8, 0x5D,
+        0x60, 0xEA, 0xFF, 0x85, 0xC0, 0x74, 0x3C, 0x8B, 0x0F, 0xE8, 0xC2, 0x4B,
+        0xEC, 0xFF, 0x8B, 0xE8, 0x85, 0xED, 0x74, 0x2D, 0xF6, 0x85, 0x71, 0x04,
+        0x00, 0x00, 0x01, 0x75, 0x24, 0x8B, 0x0F, 0xE8, 0x3C, 0x60, 0xEA, 0xFF,
+        0x80, 0xB8, 0x9C, 0x00, 0x00, 0x00, 0x00, 0x75, 0x14
+    };
+    static const BYTE exp837BDD[31] = {
+        0x6A, 0x01, 0x6A, 0x01, 0x6A, 0x01, 0x6A, 0x00, 0x55, 0x8B, 0xCE, 0xE8,
+        0x23, 0xE7, 0xFE, 0xFF, 0x84, 0xC0, 0x75, 0x0B, 0x33, 0xED, 0x83, 0xC7,
+        0x04, 0x3B, 0xFB, 0x75, 0xAA, 0xEB, 0x17
+    };
+
+    bool okTracker    = VerifyTrackerEarlyOutSignatures(exe);
+    bool okFn62       = g_f31Installed || CheckWeaponTargetScan62(pFn62, pTrk810);
+    bool ok6FC780     = RangeReadable((DWORD)(uintptr_t)pObjGetVictim, sizeof(exp6FC780)) &&
+                        memcmp(pObjGetVictim, exp6FC780, 32) == 0 &&
+                        CheckRel32Target(pObjGetVictim + 32, pTrk810) &&
+                        memcmp(pObjGetVictim + 37, exp6FC780 + 37, 14) == 0 &&
+                        CheckRel32Target(pObjGetVictim + 51, pFn62) &&
+                        memcmp(pObjGetVictim + 56, exp6FC780 + 56, sizeof(exp6FC780) - 56) == 0;
+    bool ok6DDC10     = RangeReadable((DWORD)(uintptr_t)pGetAiTt, sizeof(exp6DDC10)) &&
+                        memcmp(pGetAiTt, exp6DDC10, sizeof(exp6DDC10)) == 0;
+    bool ok837BA4     = RangeReadable((DWORD)(uintptr_t)pLoop, sizeof(exp837BA4)) &&
+                        memcmp(pLoop, exp837BA4, 10) == 0 &&
+                        CheckRel32Target(pLoop + 10, pGetAiTt) &&
+                        memcmp(pLoop + 15, exp837BA4 + 15, 6) == 0 &&
+                        CheckRel32Target(pLoop + 21, pObjGetVictim) &&
+                        memcmp(pLoop + 26, exp837BA4 + 26, 17) == 0 &&
+                        CheckRel32Target(pLoop + 43, pGetAiTt) &&
+                        memcmp(pLoop + 48, exp837BA4 + 48, sizeof(exp837BA4) - 48) == 0;
+    bool ok837BDDRead = RangeReadable((DWORD)(uintptr_t)pLoopAccept, sizeof(exp837BDD));
+    bool ok837BDDHead = ok837BDDRead && memcmp(pLoopAccept, exp837BDD, 12) == 0;
+    bool ok837BDDTail = ok837BDDRead && memcmp(pLoopAccept + 16, exp837BDD + 16, 15) == 0;
+    uintptr_t callTarget = 0;
+    bool okCallTarget = false;
+    if (ok837BDDHead) {
+        INT32 callRel = 0;
+        memcpy(&callRel, pLoopAccept + 12, 4);
+        callTarget = (uintptr_t)(pLoopAccept + 16) + (intptr_t)callRel;
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((LPCVOID)callTarget, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+            mbi.State == MEM_COMMIT &&
+            (mbi.Protect & PAGE_GUARD) == 0 &&
+            (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0) {
+            okCallTarget = true;
+        }
+    }
+
+    if (!okTracker || !okFn62 || !ok6FC780 || !ok6DDC10 || !ok837BA4 ||
+        !ok837BDDHead || !ok837BDDTail || !okCallTarget) {
+        Log("Feature32 SKIP: AllyAssistTargetOpt sig mismatch (tracker=%d fn62=%d 6FC780=%d 6DDC10=%d 837BA4=%d 837BDD_h=%d 837BDD_t=%d target=%d@0x%08X)",
+            okTracker ? 1 : 0, okFn62 ? 1 : 0, ok6FC780 ? 1 : 0, ok6DDC10 ? 1 : 0,
+            ok837BA4 ? 1 : 0, ok837BDDHead ? 1 : 0, ok837BDDTail ? 1 : 0,
+            okCallTarget ? 1 : 0, (unsigned)callTarget);
+        return;
+    }
+    g_f31WeaponScanFn = (void*)pFn62;
+
+    bool okVictim = InstallRawJmp(pObjGetVictim, (void*)&HookedObjGetCurrentVictim, 10);
+
+    BYTE patch26[26];
+    patch26[0]  = 0x57;                                                               // push edi ([esp] = it slot for *outIt)
+    patch26[1]  = 0x54;                                                               // push esp (arg4: void*** outIt = &slot)
+    patch26[2]  = 0xFF; patch26[3]  = 0xB6; patch26[4] = 0x80; patch26[5] = 0x00;
+    patch26[6]  = 0x00; patch26[7]  = 0x00;                                           // push dword ptr [esi+0x80] (arg3: selfOwner)
+    patch26[8]  = 0x8B; patch26[9]  = 0xCF;                                           // mov ecx, edi (arg1: it)
+    patch26[10] = 0x8B; patch26[11] = 0xD3;                                           // mov edx, ebx (arg2: end)
+    patch26[12] = 0xE8;                                                               // call AllyAssistFindNextEligible (__fastcall, ret 8)
+    DWORD rel32 = (DWORD)(uintptr_t)&AllyAssistFindNextEligible - (DWORD)(uintptr_t)(pLoop + 17);
+    memcpy(patch26 + 13, &rel32, 4);
+    patch26[17] = 0x5F;                                                               // pop edi (updated it from slot)
+    patch26[18] = 0x8B; patch26[19] = 0xE8;                                           // mov ebp, eax
+    patch26[20] = 0x85; patch26[21] = 0xED;                                           // test ebp, ebp
+    patch26[22] = 0x74; patch26[23] = 0x57;                                           // je short 0x837C13 (0x837BBC + 0x57)
+    patch26[24] = 0xEB; patch26[25] = 0x1F;                                           // jmp short 0x837BDD (0x837BBE + 0x1F)
+
+    bool okLoop = InstallInlinePatch(pLoop, patch26, sizeof(patch26), 57);
+    if (okVictim && okLoop) {
+        Log("Feature32 installed: AllyAssistTargetOpt v3 (6-stage weapon/tracker prefetch + inline F31=%d, 837BE8->0x%08X) @ %p / %p",
+            g_f31Installed ? 1 : 0, (unsigned)callTarget, pObjGetVictim, pLoop);
+    } else {
+        Log("Feature32 PARTIAL/FAILED: AllyAssistTargetOpt v3 victim=%d loop=%d @ %p / %p",
+            okVictim ? 1 : 0, okLoop ? 1 : 0, pObjGetVictim, pLoop);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 33: TeamIdleGroupOpt (Retail-1.12 VA 0x0070CAC0)
+//   Eliminates per-tick O(N) AIGroup tear-down/re-creation churn in
+//   TeamIdleCheck (0x0070CAC0) when all eligible members of `team` already
+//   form an identical, 1-to-1 ordered AIGroup `G` in `TheAI->m_groupList`.
+//   Preserves 100% vanilla XferCRC & Save/Load semantics:
+//     - Moves `G`'s m_groupList node to tail (matching createGroup + onEmpty).
+//     - Increments `TheAI+0x38` (m_nextGroupID) and assigns post-increment ID
+//       to `G+0x18`.
+//     - Resets all ctor/post-add fields (`0x10..0x30`, byte `0x14=1`, `0x38/3C=0`)
+//       after verifying `G` is live in `TheAI->m_groupList`, vtable == 0xC5A00C,
+//       and `G+0x34 == 0` (empty cached ObjectID vector).
+//     - Keeps `G`'s member list nodes untouched, preserving Feature 29 shadow map.
+//     - Falls back verbatim to vanilla `createGroup + 0x83C8D0` on any mismatch,
+//       empty eligible set, NULL `G`, non-NULL `obj[0x38C]`, or dirty wrapper.
+// ---------------------------------------------------------------------------
+typedef void*  (__thiscall *PFN_F33_ModGetTeam)(void* modOrAI);
+typedef void*  (__thiscall *PFN_F33_CreateGroup)(void* theAI);
+typedef void** (__thiscall *PFN_F33_GetTeamMembers)(void* wrapper);
+typedef void   (__thiscall *PFN_F33_PopulateTeamGroup)(void* team, void* grp);
+typedef BYTE   (__thiscall *PFN_F33_AIGroupPred)(void* grp);
+typedef BYTE   (__thiscall *PFN_F33_ObjKindOfMask)(void* obj, const DWORD* mask);
+typedef BYTE   (__thiscall *PFN_F33_AIVirt208)(void* ai);
+
+static const DWORD kF33AIGroupAddKindOfMask[9] = {
+    0x00000200u, 0x08000000u, 0x00000000u, 0x02000000u,
+    0u, 0u, 0u, 0u, 0u
+};
+
+static BYTE* g_f33ExeBase = NULL;
+
+static __declspec(noinline) void __fastcall HookedTeamIdleCheck(void* self, void* /*edx*/)
+{
+    BYTE* s = (BYTE*)self;
+    if (s[0xB] != 0) {
+        s[0x8] = 1;
+        s[0xB] = 0;
+    }
+    if (s[0x8] != 0 || s[0xA] != 0) return;
+
+    if (s[0x9] == 0) {
+        // Single-unit path (exact C++ rewrite of 0x0070CB73..0x0070CB93)
+        void* ai = *(void**)s;
+        void** vt = *(void***)ai;
+        if (((PFN_F33_AIVirt208)vt[0x208 / 4])(ai) != 0) {
+            if (*(BYTE*)((BYTE*)ai + 0x449) == 0) {
+                s[0xB] = 1;
+            }
+        }
+        return;
+    }
+
+    // Team path (s[0x9] != 0)
+    const Phase5Addrs* p5 = g_addr->p5;
+    BYTE* const exe = g_f33ExeBase;
+    void* theAI = *(void**)(uintptr_t)p5->theAIVA;
+    if (!theAI) return;
+
+    void* team = ((PFN_F33_ModGetTeam)(exe + p5->modGetTeamRva))(*(void**)s);
+    if (!team) {
+        // Matches 0x0070CB19 + 0x0070CB45: createGroup (increments TheAI+0x38
+        // and appends empty group to m_groupList) then return without touching s[0xB].
+        ((PFN_F33_CreateGroup)(exe + p5->createGroupRva))(theAI);
+        return;
+    }
+
+    BYTE* grpToCheck = NULL;
+    BYTE* wrapper = *(BYTE**)((BYTE*)team + 0x10);
+    if (wrapper) {
+        void** vecPair = ((PFN_F33_GetTeamMembers)(exe + p5->getTeamMembersRva))(wrapper);
+        void** it  = (void**)vecPair[0];
+        void** end = (void**)vecPair[1];
+
+        // Step 1: Locate first eligible member (without dereferencing any AIGroup)
+        BYTE* firstObj = NULL;
+        bool abortFast = false;
+        while (it != end) {
+            BYTE* obj = (BYTE*)(*it);
+            if (obj && ((*(const DWORD*)(obj + 0x80)) & 0x4u) == 0) {
+                if (*(void**)(obj + 0x38C) != NULL) {
+                    // Never invoke obj[0x38C]->vtbl[0]() in fast path; defer to vanilla fallback.
+                    abortFast = true;
+                    break;
+                }
+                if (*(void**)(obj + 0x374) != NULL ||
+                    ((PFN_F33_ObjKindOfMask)(exe + p5->objKindOfMaskRva))(obj, kF33AIGroupAddKindOfMask) != 0) {
+                    firstObj = obj;
+                    break;
+                }
+            }
+            ++it;
+        }
+
+        // Step 2: Validate G != NULL and G is live in TheAI->m_groupList BEFORE dereferencing G
+        if (!abortFast && firstObj) {
+            BYTE* G = *(BYTE**)(firstObj + 0x238);
+            if (G) {
+                BYTE* mSentinel = (BYTE*)theAI + 0x28;
+                BYTE* listNode = NULL;
+                BYTE* tailNode = *(BYTE**)(mSentinel + 4); // [TheAI + 0x2C]
+                if (tailNode != mSentinel && *(BYTE**)(tailNode + 8) == G) {
+                    listNode = tailNode;
+                } else {
+                    for (BYTE* cur = *(BYTE**)mSentinel; cur != mSentinel; cur = *(BYTE**)cur) {
+                        if (*(BYTE**)(cur + 8) == G) {
+                            listNode = cur;
+                            break;
+                        }
+                    }
+                }
+
+                // Step 3: G is proven live; verify vtable == aiGroupVtableVA and empty ObjectID cache vector
+                if (listNode &&
+                    *(const DWORD*)G == p5->aiGroupVtableVA &&
+                    *(const DWORD*)(G + 0x34) == 0u) {
+                    // Step 4: Verify exact 1-to-1 ordered match with G's member list [G+4]
+                    BYTE* gSentinel = G + 4;
+                    BYTE* gNode = *(BYTE**)gSentinel;
+                    bool matched = (gNode != gSentinel && *(BYTE**)(gNode + 8) == firstObj);
+                    if (matched) {
+                        gNode = *(BYTE**)gNode;
+                        ++it;
+                        while (it != end) {
+                            BYTE* obj = (BYTE*)(*it);
+                            if (obj && ((*(const DWORD*)(obj + 0x80)) & 0x4u) == 0) {
+                                if (*(void**)(obj + 0x38C) != NULL) {
+                                    matched = false;
+                                    break;
+                                }
+                                if (*(void**)(obj + 0x374) != NULL ||
+                                    ((PFN_F33_ObjKindOfMask)(exe + p5->objKindOfMaskRva))(obj, kF33AIGroupAddKindOfMask) != 0) {
+                                    if (*(BYTE**)(obj + 0x238) != G ||
+                                        gNode == gSentinel ||
+                                        *(BYTE**)(gNode + 8) != obj) {
+                                        matched = false;
+                                        break;
+                                    }
+                                    gNode = *(BYTE**)gNode;
+                                }
+                            }
+                            ++it;
+                        }
+                    }
+
+                    // Step 5: Exact list exhaustion + post-scan dirty check -> commit O(1) reuse
+                    if (matched && gNode == gSentinel && wrapper[0x18] == 0) {
+                        // Move listNode to tail of TheAI->m_groupList if not already tail
+                        if (listNode != *(BYTE**)(mSentinel + 4)) {
+                            BYTE* prev = *(BYTE**)(listNode + 4);
+                            BYTE* next = *(BYTE**)(listNode + 0);
+                            *(BYTE**)(prev + 0) = next;
+                            *(BYTE**)(next + 4) = prev;
+                            BYTE* last = *(BYTE**)(mSentinel + 4);
+                            *(BYTE**)(listNode + 0) = mSentinel;
+                            *(BYTE**)(listNode + 4) = last;
+                            *(BYTE**)(last + 0) = listNode;
+                            *(BYTE**)(mSentinel + 4) = listNode;
+                        }
+
+                        // Increment TheAI+0x38 and assign post-increment group ID to G+0x18
+                        DWORD newId = *(DWORD*)((BYTE*)theAI + 0x38) + 1u;
+                        *(DWORD*)((BYTE*)theAI + 0x38) = newId;
+
+                        // Reset ctor + post-add fields (never touching vtable +0x00 or sentinel +0x04/+0x08)
+                        *(DWORD*)(G + 0x10) = 0u;
+                        *(BYTE*) (G + 0x14) = 1u; // byte store: dirty=1 after >=1 member added
+                        *(DWORD*)(G + 0x18) = newId;
+                        *(DWORD*)(G + 0x1C) = 0u;
+                        *(DWORD*)(G + 0x20) = 0u;
+                        *(DWORD*)(G + 0x24) = 0u;
+                        *(DWORD*)(G + 0x28) = *(const DWORD*)(exe + p5->float10Rva); // 10.0f
+                        *(DWORD*)(G + 0x2C) = 0u;
+                        *(DWORD*)(G + 0x30) = 0u;
+                        // G+0x34 is already 0u by precondition
+                        *(DWORD*)(G + 0x38) = 0u;
+                        *(DWORD*)(G + 0x3C) = 0u;
+
+                        grpToCheck = G;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!grpToCheck) {
+        grpToCheck = (BYTE*)((PFN_F33_CreateGroup)(exe + p5->createGroupRva))(theAI);
+        if (!grpToCheck) return;
+        ((PFN_F33_PopulateTeamGroup)(exe + p5->populateTeamGroupRva))(team, grpToCheck);
+    }
+
+    // Shared epilogue for both fast path and fallback (exact match to 0x0070CB56..0x0070CB6F)
+    if (((PFN_F33_AIGroupPred)(exe + p5->aiGroupPred5410Rva))(grpToCheck) != 0) {
+        if (((PFN_F33_AIGroupPred)(exe + p5->aiGroupPred5460Rva))(grpToCheck) == 0) {
+            s[0xB] = 1;
+        }
+    }
+}
+
+static void InstallTeamIdleGroupOpt(BYTE* exe)
+{
+    if (!g_addr->p5 || g_peStamp != g_addr->timeDateStamp || !g_addr->p5->teamIdleCheckRva) return;
+    const Phase5Addrs* p5 = g_addr->p5;
+
+    BYTE* pFn         = exe + p5->teamIdleCheckRva;
+    BYTE* pModGetTeam = exe + p5->modGetTeamRva;
+    BYTE* pGetMem     = exe + p5->getTeamMembersRva;
+    BYTE* pKindOf     = exe + p5->objKindOfMaskRva;
+    BYTE* pPred5410   = exe + p5->aiGroupPred5410Rva;
+    BYTE* pPred5460   = exe + p5->aiGroupPred5460Rva;
+    BYTE* pCreateGrp  = exe + p5->createGroupRva;
+    BYTE* pPopTeam    = exe + p5->populateTeamGroupRva;
+    BYTE* pFloat10    = exe + p5->float10Rva;
+
+    static const BYTE exp70CAC0[212] = {
+        0x56, 0x8B, 0xF1, 0x80, 0x7E, 0x0B, 0x00, 0x74, 0x08, 0xC6, 0x46, 0x08, 0x01, 0xC6, 0x46, 0x0B,
+        0x00, 0x80, 0x7E, 0x08, 0x00, 0x0F, 0x85, 0x96, 0x00, 0x00, 0x00, 0x80, 0x7E, 0x0A, 0x00, 0x0F,
+        0x85, 0x8C, 0x00, 0x00, 0x00, 0x80, 0x7E, 0x09, 0x00, 0x0F, 0x84, 0x84, 0x00, 0x00, 0x00, 0x8B,
+        0x06, 0x8B, 0x48, 0x08, 0x8B, 0x81, 0x14, 0x04, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x14, 0x83, 0xB8,
+        0xF8, 0x01, 0x00, 0x00, 0x00, 0x75, 0x0B, 0x8B, 0x89, 0x18, 0x04, 0x00, 0x00, 0xE8, 0xFE, 0xBC,
+        0x12, 0x00, 0x8B, 0x0D, 0x08, 0x89, 0xCE, 0x00, 0x57, 0xE8, 0xC2, 0x46, 0x11, 0x00, 0x8B, 0x0E,
+        0x8B, 0x49, 0x08, 0x8B, 0xF8, 0x8B, 0x81, 0x14, 0x04, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x41, 0x83,
+        0xB8, 0xF8, 0x01, 0x00, 0x00, 0x00, 0x75, 0x0B, 0x8B, 0x89, 0x18, 0x04, 0x00, 0x00, 0xE8, 0xCD,
+        0xBC, 0x12, 0x00, 0x85, 0xC0, 0x74, 0x29, 0x8B, 0x0E, 0x57, 0xE8, 0xF1, 0x2B, 0xFE, 0xFF, 0x8B,
+        0xC8, 0xE8, 0x7A, 0xFD, 0x12, 0x00, 0x8B, 0xCF, 0xE8, 0xB3, 0x88, 0x0F, 0x00, 0x84, 0xC0, 0x74,
+        0x0F, 0x8B, 0xCF, 0xE8, 0xF8, 0x88, 0x0F, 0x00, 0x84, 0xC0, 0x75, 0x04, 0xC6, 0x46, 0x0B, 0x01,
+        0x5F, 0x5E, 0xC3, 0x8B, 0x0E, 0x8B, 0x11, 0x8B, 0x82, 0x08, 0x02, 0x00, 0x00, 0xFF, 0xD0, 0x84,
+        0xC0, 0x74, 0xEE, 0x8B, 0x0E, 0x80, 0xB9, 0x49, 0x04, 0x00, 0x00, 0x00, 0x75, 0xE3, 0xC6, 0x46,
+        0x0B, 0x01, 0x5E, 0xC3
+    };
+    static const BYTE exp6EF740[29] = {
+        0x8B, 0x49, 0x08,
+        0x8B, 0x81, 0x14, 0x04, 0x00, 0x00,
+        0x85, 0xC0, 0x74, 0x14,
+        0x83, 0xB8, 0xF8, 0x01, 0x00, 0x00, 0x00,
+        0x75, 0x0B,
+        0x8B, 0x89, 0x18, 0x04, 0x00, 0x00,
+        0xE9
+    };
+    static const BYTE exp8351E0[13] = {
+        0x56, 0x8B, 0xF1, 0xE8, 0xE8, 0xFE, 0xFF, 0xFF, 0x8D, 0x46, 0x1C, 0x5E, 0xC3
+    };
+    static const BYTE exp7DF6C0[10] = {
+        0x8B, 0x49, 0x04, 0x8B, 0x01, 0x8B, 0x40, 0x08, 0xFF, 0xE0
+    };
+    static const BYTE exp805410[12] = {
+        0x55, 0x56, 0x8D, 0x69, 0x04, 0x57, 0x8B, 0x7D, 0x00, 0x3B, 0xFD, 0x74
+    };
+    static const BYTE exp805460[12] = {
+        0x8B, 0x41, 0x04, 0x8D, 0x51, 0x04, 0x3B, 0xC2, 0x74, 0x26, 0x8D, 0x9B
+    };
+    static const BYTE exp8211E0[12] = {
+        0x56, 0x57, 0x6A, 0x44, 0x8B, 0xF1, 0xE8, 0xB5, 0x57, 0xBF, 0xFF, 0x83
+    };
+    static const BYTE exp83C8D0[12] = {
+        0x53, 0x8B, 0x5C, 0x24, 0x08, 0x85, 0xDB, 0x57, 0x8B, 0xF9, 0x74, 0x60
+    };
+
+    bool okIdle =
+        RangeReadable((DWORD)(uintptr_t)pFn, sizeof(exp70CAC0)) &&
+        memcmp(pFn, exp70CAC0, 78) == 0 &&
+        memcmp(pFn + 82, exp70CAC0 + 82, 2) == 0 &&
+        *(const DWORD*)(pFn + 84) == p5->theAIVA &&
+        pFn[88] == exp70CAC0[88] &&
+        CheckRel32Target(pFn + 89, pCreateGrp) &&
+        memcmp(pFn + 94, exp70CAC0 + 94, 33) == 0 &&
+        memcmp(pFn + 131, exp70CAC0 + 131, 7) == 0 &&
+        CheckRel32Target(pFn + 138, pModGetTeam) &&
+        memcmp(pFn + 143, exp70CAC0 + 143, 2) == 0 &&
+        CheckRel32Target(pFn + 145, pPopTeam) &&
+        memcmp(pFn + 150, exp70CAC0 + 150, 2) == 0 &&
+        CheckRel32Target(pFn + 152, pPred5410) &&
+        memcmp(pFn + 157, exp70CAC0 + 157, 6) == 0 &&
+        CheckRel32Target(pFn + 163, pPred5460) &&
+        memcmp(pFn + 168, exp70CAC0 + 168, sizeof(exp70CAC0) - 168) == 0;
+
+    bool okCreateGrp =
+        RangeReadable((DWORD)(uintptr_t)pCreateGrp, sizeof(exp8211E0)) &&
+        memcmp(pCreateGrp, exp8211E0, 6) == 0 &&
+        CheckRel32Target(pCreateGrp + 6, (const BYTE*)(uintptr_t)g_addr->engineAllocVA) &&
+        pCreateGrp[11] == exp8211E0[11];
+
+    if (!okIdle || !okCreateGrp ||
+        !RangeReadable((DWORD)(uintptr_t)pModGetTeam, sizeof(exp6EF740)) || memcmp(pModGetTeam, exp6EF740, sizeof(exp6EF740)) != 0 ||
+        !RangeReadable((DWORD)(uintptr_t)pGetMem, sizeof(exp8351E0)) || memcmp(pGetMem, exp8351E0, sizeof(exp8351E0)) != 0 ||
+        !RangeReadable((DWORD)(uintptr_t)pKindOf, sizeof(exp7DF6C0)) || memcmp(pKindOf, exp7DF6C0, sizeof(exp7DF6C0)) != 0 ||
+        !RangeReadable((DWORD)(uintptr_t)pPred5410, sizeof(exp805410)) || memcmp(pPred5410, exp805410, sizeof(exp805410)) != 0 ||
+        !RangeReadable((DWORD)(uintptr_t)pPred5460, sizeof(exp805460)) || memcmp(pPred5460, exp805460, sizeof(exp805460)) != 0 ||
+        !RangeReadable((DWORD)(uintptr_t)pPopTeam, sizeof(exp83C8D0)) || memcmp(pPopTeam, exp83C8D0, sizeof(exp83C8D0)) != 0 ||
+        !RangeReadable((DWORD)(uintptr_t)pFloat10, 4) || *(const DWORD*)pFloat10 != 0x41200000u) {
+        Log("Feature33 SKIP: TeamIdleGroupOpt signature mismatch @ %p", pFn);
+        return;
+    }
+
+    g_f33ExeBase = exe;
+    if (InstallRawJmp(pFn, (void*)&HookedTeamIdleCheck, 7)) {
+        Log("Feature33 installed: TeamIdleGroupOpt (O(1) AIGroup reuse) @ %p", pFn);
+    } else {
+        Log("Feature33 FAILED: TeamIdleGroupOpt @ %p", pFn);
+    }
+}
+
 static void __stdcall RecordFrameCrc(DWORD crc)
 {
     DWORD frame = 0, mode = 0;
@@ -4002,6 +6322,13 @@ static void __stdcall RecordFrameCrc(DWORD crc)
     e.frame = frame;
     e.crc   = crc;
     e.mode  = mode;
+    if (g_cfgPerfLog) {
+        static DWORD s_lastPerfCrcFrame = 0xFFFFFFFFu;
+        if (frame != s_lastPerfCrcFrame && (frame == 100 || frame == 300 || (frame > 0 && (frame % 500) == 0))) {
+            s_lastPerfCrcFrame = frame;
+            Log("PerfCRC: frame=%u crc=0x%08X mode=%u", frame, crc, mode);
+        }
+    }
 }
 
 static void __declspec(naked) CrcSampleDetour()
@@ -4310,6 +6637,7 @@ static void QuerySystemMemStats(DWORD* memLoadPctOut, DWORD* availPageMbOut)
 
 static DWORD WINAPI WatchdogThread(LPVOID)
 {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     HANDLE hMain = NULL;
     DWORD hMainTid = 0;
     DWORD lastVaTick = 0;
@@ -4321,8 +6649,8 @@ static DWORD WINAPI WatchdogThread(LPVOID)
         Sleep(2000);
         DWORD now = GetTickCount();
 
-        // 1. 32-bit VA watermark check every 10s (with hysteresis reset)
-        if (g_cfgCrashDiag && (DWORD)(now - lastVaTick) >= 10000) {
+        // 1. 32-bit VA watermark check every 30s (with hysteresis reset)
+        if (g_cfgCrashDiag && (DWORD)(now - lastVaTick) >= 30000) {
             lastVaTick = now;
             SIZE_T freeVa = 0, maxFree = 0;
             QueryVirtualMemoryStats(&freeVa, &maxFree);
@@ -4351,19 +6679,23 @@ static DWORD WINAPI WatchdogThread(LPVOID)
         // 2. Main-thread hang watchdog
         DWORD curMainTid = g_mainThreadId;
         if (g_cfgHangWatchdogSec > 0 && g_presentSeq > 10 && curMainTid != 0) {
-            if (hMain && (hMainTid != curMainTid || WaitForSingleObject(hMain, 0) == WAIT_OBJECT_0)) {
+            if (hMain && (hMainTid != curMainTid || WaitForSingleObject(hMain, 0) != WAIT_TIMEOUT)) {
                 CloseHandle(hMain);
                 hMain = NULL;
                 hMainTid = 0;
             }
             if (!hMain) {
-                hMain = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                hMain = OpenThread(SYNCHRONIZE | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
                                    FALSE, curMainTid);
                 if (hMain) hMainTid = curMainTid;
             }
-            DWORD stallMs = now - g_lastPresentTick;
+            DWORD lastTick = g_lastPresentTick;
+            _ReadBarrier();
+            DWORD nowHang = GetTickCount();
+            int deltaHang = (int)(nowHang - lastTick);
+            DWORD stallMs = (deltaHang > 0) ? (DWORD)deltaHang : 0;
             if (hMain && stallMs >= (DWORD)g_cfgHangWatchdogSec * 1000 &&
-                (lastHangLogTick == 0 || (DWORD)(now - lastHangLogTick) >= 30000)) {
+                (lastHangLogTick == 0 || (DWORD)(nowHang - lastHangLogTick) >= 30000)) {
                 LONG seqBefore = g_presentSeq;
                 DWORD eip1 = 0, esp1 = 0, eip2 = 0, esp2 = 0;
                 ULONGLONG cpu1 = 0, cpu2 = 0;
@@ -5165,8 +7497,7 @@ static bool WriteMsvcStdStringSafe(BYTE* strObj, const char* val, bool* changedO
 static bool ApplyExtRulesToEnhancer(bool logAlways)
 {
     DWORD frame = 0, mode = 0;
-    GetGameFrameAndMode(&frame, &mode);
-    if (frame > 0) return false; // Never mutate mid-match (lockstep safety)
+    if (!TryGetGameFrameAndMode(&frame, &mode) || frame > 0) return false; // Fail-closed: never mutate mid-match or if unreadable
 
     HMODULE hEnh = GetModuleHandleA("EnhancerCorona.dll");
     if (!VerifyEnhancerCoronaAbi(hEnh)) return false;
@@ -5176,8 +7507,7 @@ static bool ApplyExtRulesToEnhancer(bool logAlways)
     // so concurrent Present/recvfrom threads can never overwrite newer rules with a stale snapshot.
     EnterCriticalSection(&g_extRuleApplyLock);
 
-    GetGameFrameAndMode(&frame, &mode);
-    if (frame > 0) {
+    if (!TryGetGameFrameAndMode(&frame, &mode) || frame > 0) {
         LeaveCriticalSection(&g_extRuleApplyLock);
         return false;
     }
@@ -5395,8 +7725,7 @@ static void LogEnhancerExtRuleStatus()
 static void PollLanExtRuleFromPresent()
 {
     DWORD frame = 0, mode = 0;
-    GetGameFrameAndMode(&frame, &mode);
-    if (frame > 0) return;
+    if (!TryGetGameFrameAndMode(&frame, &mode) || frame > 0) return;
 
     DWORD now = GetTickCount();
     bool dirty = (InterlockedExchange(&g_extRuleDirty, 0) != 0);
@@ -5426,9 +7755,8 @@ static bool HandleAptCliExtRule(const char* args)
         return false;
     }
     DWORD frame = 0, mode = 0;
-    GetGameFrameAndMode(&frame, &mode);
-    if (frame > 0) {
-        Log("LanExtRule: rejected EXTRULE while frame=%u > 0 (lockstep safety)", frame);
+    if (!TryGetGameFrameAndMode(&frame, &mode) || frame > 0) {
+        Log("LanExtRule: rejected EXTRULE while frame=%u > 0 or GameLogic unreadable (lockstep safety)", frame);
         return false;
     }
     if (_stricmp(args, "RESET") == 0) {
@@ -5533,8 +7861,7 @@ static void MaybeBroadcastExtRule(SOCKET s, const sockaddr_in* dst)
 {
     if (!g_cfgLanExtRule || !g_origSendto || !dst) return;
     DWORD frame = 0, mode = 0;
-    GetGameFrameAndMode(&frame, &mode);
-    if (frame > 0) return;
+    if (!TryGetGameFrameAndMode(&frame, &mode) || frame > 0) return;
 
     DWORD now = GetTickCount();
     DWORD fallbackSelfIp = GetPrimaryLanIpNet();
@@ -5596,8 +7923,7 @@ static void HandleIncomingExtRulePacket(const LanExtRulePacket* pkt, DWORD srcIp
     if (IsLocalLanIp(srcIpNet)) return;
 
     DWORD frame = 0, mode = 0;
-    GetGameFrameAndMode(&frame, &mode);
-    if (frame > 0) return;
+    if (!TryGetGameFrameAndMode(&frame, &mode) || frame > 0) return;
 
     char cheatBuf[12], aiBuf[12];
     memcpy(cheatBuf, pkt->cheatMult, 12);
@@ -5615,8 +7941,7 @@ static void HandleIncomingExtRulePacket(const LanExtRulePacket* pkt, DWORD srcIp
     bool shouldLog = false;
 
     EnterCriticalSection(&g_extRuleLock);
-    GetGameFrameAndMode(&frame, &mode);
-    if (frame > 0) {
+    if (!TryGetGameFrameAndMode(&frame, &mode) || frame > 0) {
         LeaveCriticalSection(&g_extRuleLock);
         return;
     }
@@ -5804,8 +8129,7 @@ static DWORD WINAPI ExtRuleSidebandThread(LPVOID)
         if (InterlockedCompareExchange(&g_extRuleStop, 0, 0) != 0) break;
 
         DWORD frame = 0, mode = 0;
-        GetGameFrameAndMode(&frame, &mode);
-        if (frame > 0) continue;
+        if (!TryGetGameFrameAndMode(&frame, &mode) || frame > 0) continue;
 
         DWORD now = GetTickCount();
         DWORD selfIp = GetPrimaryLanIpNet();
@@ -6197,15 +8521,16 @@ static void InstallLanNicFix(BYTE* base)
 }
 
 // ---------------------------------------------------------------------------
-// Feature 16: ActivePairOpt (BroadPhase Table #2 @ BP+0xAE10)
-//   Replaces the tiny 0x493 (1,171)-bucket linked-list ActivePairTable with:
+// Feature 16: ActivePairOpt v2 (Deterministic BroadPhase Table #2 @ BP+0xAE10)
+//   Preserves 100% bit-exact vanilla 0x493 (1,171) bucket iteration order
+//   (head-insert, bucket 0..1170 head-to-tail ProcessCollisions) while:
 //     - 65,536-bucket (2^16) avalanche hash index for O(1) Remove/Insert
-//     - Cache-line-packed (64B) dense node array (MEM_RESERVE 262,144 slots
+//     - Cache-line-packed (64B) dense node array (MEM_RESERVE 524,288 slots
 //       committed on demand so base pointer NEVER moves during re-entrancy)
-//     - Parallel L1-resident uint8_t states[] for 4-wide (0x02020202) skipping
-//       of ignored (state==2) pairs in ProcessCollisions (0x009980E0) without
-//       dereferencing nodes[i], bodyA, or bodyB.
-//     - Re-entrant Remove during OnCollide uses tombstone + post-loop compact.
+//     - Sequential prefetched UpdateDirty scan over dense nodes[] (order-independent)
+//     - Per-bucket nonIgnoreCount + 37-DWORD activeBucketMask for O(active)
+//       ProcessCollisions skipping all ignore-only buckets via _BitScanForward
+//     - Exact re-entrant cursor (curIterNext) + tombstone/compact after iterDepth==0
 //   Verified all 6 functions touching BP+0xAE10:
 //     - UpdateDirty       @ RVA 0x598010 (6B)
 //     - ProcessCollisions @ RVA 0x5980E0 (5B)
@@ -6217,6 +8542,7 @@ static void InstallLanNicFix(BYTE* base)
 static const DWORD ACT_EXT_MAGIC0    = 0x52413352u; // odd sentinel (never aligned heap ptr)
 static const DWORD ACT_EXT_MAGIC2    = 0xA55A3352u; // second odd sentinel
 static const DWORD ACT_ORIG_BUCKETS  = 0x493u;      // 1,171 original inline buckets
+static const DWORD ACT_MASK_WORDS    = (0x493u + 31u) / 32u; // 37 DWORDs (1,184 bits)
 static const DWORD ACT_BUCKET_COUNT  = 1u << 16;    // 65,536 buckets
 static const DWORD ACT_BUCKET_MASK   = (1u << 16) - 1u;
 static const DWORD ACT_NONE          = 0xFFFFFFFFu;
@@ -6234,21 +8560,50 @@ struct ActivePairNode {
     float pos[3];       // +0x14
     float normal[3];    // +0x20
     // --- end of 0x2C (44B) game pair payload ---
-    DWORD prevInHash;   // +0x2C (ACT_NONE if bucket head)
-    DWORD nextInHash;   // +0x30 (ACT_NONE if tail)
-    DWORD hashBucket;   // +0x34 (0..65535)
-    DWORD _pad[2];      // +0x38..0x3F (total = 64 bytes)
+    DWORD prevInHash;   // +0x2C (ACT_NONE if 65536-hash bucket head)
+    DWORD nextInHash;   // +0x30 (ACT_NONE if 65536-hash bucket tail)
+    WORD  hashBucket;   // +0x34 (0..65535)
+    WORD  origBucket;   // +0x36 (0..1170, exact vanilla ((idA<<16)+idB)%0x493)
+    DWORD prevInOrig;   // +0x38 (ACT_NONE if vanilla bucket head)
+    DWORD _pad3C;       // +0x3C (padding to preserve 64B cacheline alignment; nextInOrig moved to origLinks)
 };
+typedef char ActPairNodeSizeCheck[(sizeof(ActivePairNode) == 64) ? 1 : -1];
+
+struct ActOrigLink {
+    DWORD nextInOrig;   // +0x00 (ACT_NONE if vanilla bucket tail)
+    BYTE  state;        // +0x04 (0=dirty, 1=collide, 2=ignore, 3=tombstone)
+    BYTE  _pad[3];      // +0x05..0x07
+};
+typedef char ActOrigLinkSizeCheck[(sizeof(ActOrigLink) == 8) ? 1 : -1];
+
+static const DWORD ACT_MAX_ITER_STACK = 8u;
 
 struct ActivePairState {
     ActivePairNode* nodes;
-    BYTE*           states;
+    ActOrigLink*    origLinks;
     DWORD           count;
     DWORD           capacity;
     DWORD           tombstones;
-    bool            iterating;
+    DWORD           iterDepth;
+    DWORD           clearGen;
+    DWORD           iterNextStack[ACT_MAX_ITER_STACK];
+    DWORD           origHeads[ACT_ORIG_BUCKETS];
+    DWORD           nonIgnoreCount[ACT_ORIG_BUCKETS];
+    DWORD           activeBucketMask[ACT_MASK_WORDS];
     DWORD           buckets[ACT_BUCKET_COUNT];
 };
+
+static __forceinline void ActAdvanceIterCursors(ActivePairState* st, DWORD removedIdx, DWORD nextIdx)
+{
+    DWORD depth = st->iterDepth;
+    if (depth == 0u) return;
+    if (depth > ACT_MAX_ITER_STACK) depth = ACT_MAX_ITER_STACK;
+    for (DWORD d = 0; d < depth; d++) {
+        if (st->iterNextStack[d] == removedIdx) {
+            st->iterNextStack[d] = nextIdx;
+        }
+    }
+}
 
 typedef void* (__fastcall *PFN_VGetObj)(void* obj, void* edx);
 typedef BYTE  (__fastcall *PFN_VCheckCollide)(void* obj, void* edx, void* other, float* pos, float* normal);
@@ -6263,6 +8618,20 @@ static __forceinline DWORD ActPairHash(DWORD id1, DWORD id2)
     return h & ACT_BUCKET_MASK;
 }
 
+static __forceinline void ActIncNonIgnore(ActivePairState* st, DWORD origB)
+{
+    if (st->nonIgnoreCount[origB]++ == 0u) {
+        st->activeBucketMask[origB >> 5] |= (1u << (origB & 31u));
+    }
+}
+
+static __forceinline void ActDecNonIgnore(ActivePairState* st, DWORD origB)
+{
+    if (st->nonIgnoreCount[origB] > 0u && --st->nonIgnoreCount[origB] == 0u) {
+        st->activeBucketMask[origB >> 5] &= ~(1u << (origB & 31u));
+    }
+}
+
 static __forceinline bool ActEnsureCapacity(ActivePairState* st, DWORD need)
 {
     if (need <= st->capacity) return true;
@@ -6271,11 +8640,14 @@ static __forceinline bool ActEnsureCapacity(ActivePairState* st, DWORD need)
             Log("Feature16 WARN: ActivePairOpt reached ACT_MAX_NODES (%u)", ACT_MAX_NODES);
         return false;
     }
-    DWORD newCap = st->capacity + ACT_COMMIT_CHUNK;
+    DWORD oldCap = st->capacity;
+    DWORD newCap = oldCap + ACT_COMMIT_CHUNK;
     while (newCap < need) newCap += ACT_COMMIT_CHUNK;
     if (newCap > ACT_MAX_NODES) newCap = ACT_MAX_NODES;
-    SIZE_T commitBytes = (SIZE_T)(newCap - st->capacity) * sizeof(ActivePairNode);
-    if (!VirtualAlloc(st->nodes + st->capacity, commitBytes, MEM_COMMIT, PAGE_READWRITE))
+    SIZE_T delta = (SIZE_T)(newCap - oldCap);
+    if (!VirtualAlloc(st->nodes + oldCap, delta * sizeof(ActivePairNode), MEM_COMMIT, PAGE_READWRITE))
+        return false;
+    if (!VirtualAlloc(st->origLinks + oldCap, delta * sizeof(ActOrigLink), MEM_COMMIT, PAGE_READWRITE))
         return false;
     st->capacity = newCap;
     return true;
@@ -6298,13 +8670,30 @@ static __forceinline void ActUnlinkHash(ActivePairState* st, DWORD idx)
     n->nextInHash = ACT_NONE;
 }
 
+static __forceinline void ActUnlinkOrig(ActivePairState* st, DWORD idx)
+{
+    ActivePairNode* n = &st->nodes[idx];
+    DWORD prev = n->prevInOrig;
+    DWORD next = st->origLinks[idx].nextInOrig;
+    if (prev == ACT_NONE) {
+        st->origHeads[n->origBucket] = next;
+    } else {
+        st->origLinks[prev].nextInOrig = next;
+    }
+    if (next != ACT_NONE) {
+        st->nodes[next].prevInOrig = prev;
+    }
+    n->prevInOrig = ACT_NONE;
+    st->origLinks[idx].nextInOrig = ACT_NONE;
+}
+
 static __forceinline void ActSwapRemoveAt(ActivePairState* st, DWORD idx)
 {
     DWORD last = st->count - 1u;
     if (idx != last) {
         st->nodes[idx] = st->nodes[last];
-        st->states[idx] = st->states[last];
-        if (st->states[idx] != 3u) {
+        st->origLinks[idx] = st->origLinks[last];
+        if (st->origLinks[idx].state != 3u) {
             ActivePairNode* moved = &st->nodes[idx];
             DWORD prev = moved->prevInHash;
             DWORD next = moved->nextInHash;
@@ -6316,6 +8705,16 @@ static __forceinline void ActSwapRemoveAt(ActivePairState* st, DWORD idx)
             if (next != ACT_NONE) {
                 st->nodes[next].prevInHash = idx;
             }
+            DWORD op = moved->prevInOrig;
+            DWORD on = st->origLinks[idx].nextInOrig;
+            if (op == ACT_NONE) {
+                st->origHeads[moved->origBucket] = idx;
+            } else {
+                st->origLinks[op].nextInOrig = idx;
+            }
+            if (on != ACT_NONE) {
+                st->nodes[on].prevInOrig = idx;
+            }
         }
     }
     st->count = last;
@@ -6325,8 +8724,8 @@ static void ActCompactTombstones(ActivePairState* st)
 {
     DWORD i = 0;
     while (i < st->count) {
-        if (st->states[i] == 3u) {
-            while (st->count > i && st->states[st->count - 1u] == 3u) {
+        if (st->origLinks[i].state == 3u) {
+            while (st->count > i && st->origLinks[st->count - 1u].state == 3u) {
                 st->count--;
             }
             if (i < st->count) {
@@ -6347,21 +8746,33 @@ static ActivePairState* ActCreateStateAndMigrate(void* tbl)
     if (!st) return NULL;
     ActivePairNode* nodes = (ActivePairNode*)VirtualAlloc(
         NULL, (SIZE_T)ACT_MAX_NODES * sizeof(ActivePairNode), MEM_RESERVE, PAGE_READWRITE);
-    BYTE* states = (BYTE*)VirtualAlloc(
-        NULL, ACT_MAX_NODES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!nodes || !states || !VirtualAlloc(nodes, (SIZE_T)ACT_COMMIT_CHUNK * sizeof(ActivePairNode), MEM_COMMIT, PAGE_READWRITE)) {
+    ActOrigLink* origLinks = (ActOrigLink*)VirtualAlloc(
+        NULL, (SIZE_T)ACT_MAX_NODES * sizeof(ActOrigLink), MEM_RESERVE, PAGE_READWRITE);
+    if (!nodes || !origLinks) {
         if (nodes) VirtualFree(nodes, 0, MEM_RELEASE);
-        if (states) VirtualFree(states, 0, MEM_RELEASE);
+        if (origLinks) VirtualFree(origLinks, 0, MEM_RELEASE);
         VirtualFree(st, 0, MEM_RELEASE);
         return NULL;
     }
     st->nodes = nodes;
-    st->states = states;
+    st->origLinks = origLinks;
     st->count = 0;
-    st->capacity = ACT_COMMIT_CHUNK;
+    st->capacity = 0;
     st->tombstones = 0;
-    st->iterating = false;
+    st->iterDepth = 0;
+    st->clearGen = 0;
+    memset(st->iterNextStack, 0xFF, sizeof(st->iterNextStack));
+    memset(st->origHeads, 0xFF, sizeof(st->origHeads));
+    memset(st->nonIgnoreCount, 0, sizeof(st->nonIgnoreCount));
+    memset(st->activeBucketMask, 0, sizeof(st->activeBucketMask));
     memset(st->buckets, 0xFF, sizeof(st->buckets));
+
+    if (!ActEnsureCapacity(st, ACT_COMMIT_CHUNK)) {
+        VirtualFree(nodes, 0, MEM_RELEASE);
+        VirtualFree(origLinks, 0, MEM_RELEASE);
+        VirtualFree(st, 0, MEM_RELEASE);
+        return NULL;
+    }
 
     PFN_EngineFree fnFree = (PFN_EngineFree)(g_addr->engineFreeVA);
     void** orig = (void**)tbl;
@@ -6374,7 +8785,7 @@ static ActivePairState* ActCreateStateAndMigrate(void* tbl)
             existingCount++;
             if (existingCount > ACT_MAX_NODES) {
                 VirtualFree(nodes, 0, MEM_RELEASE);
-                VirtualFree(states, 0, MEM_RELEASE);
+                VirtualFree(origLinks, 0, MEM_RELEASE);
                 VirtualFree(st, 0, MEM_RELEASE);
                 return NULL;
             }
@@ -6383,7 +8794,7 @@ static ActivePairState* ActCreateStateAndMigrate(void* tbl)
     }
     if (existingCount > 0 && !ActEnsureCapacity(st, existingCount)) {
         VirtualFree(nodes, 0, MEM_RELEASE);
-        VirtualFree(states, 0, MEM_RELEASE);
+        VirtualFree(origLinks, 0, MEM_RELEASE);
         VirtualFree(st, 0, MEM_RELEASE);
         return NULL;
     }
@@ -6392,6 +8803,7 @@ static ActivePairState* ActCreateStateAndMigrate(void* tbl)
         BYTE* cur = (BYTE*)orig[b];
         if (!cur) continue;
         orig[b] = NULL;
+        DWORD tailIdx = ACT_NONE;
         while (cur) {
             BYTE* nxt = *(BYTE**)(cur + 0x30);
             DWORD idx = st->count++;
@@ -6401,10 +8813,24 @@ static ActivePairState* ActCreateStateAndMigrate(void* tbl)
             DWORD oldHead = st->buckets[h];
             dst->prevInHash = ACT_NONE;
             dst->nextInHash = oldHead;
-            dst->hashBucket = h;
+            dst->hashBucket = (WORD)h;
+            dst->origBucket = (WORD)b;
             if (oldHead != ACT_NONE) st->nodes[oldHead].prevInHash = idx;
             st->buckets[h] = idx;
-            st->states[idx] = (dst->state <= 2u) ? (BYTE)dst->state : 0u;
+
+            // Append to tail of origHeads[b] to preserve exact vanilla head-to-tail order
+            dst->prevInOrig = tailIdx;
+            st->origLinks[idx].nextInOrig = ACT_NONE;
+            if (tailIdx == ACT_NONE) {
+                st->origHeads[b] = idx;
+            } else {
+                st->origLinks[tailIdx].nextInOrig = idx;
+            }
+            tailIdx = idx;
+
+            BYTE s = (dst->state <= 2u) ? (BYTE)dst->state : 0u;
+            st->origLinks[idx].state = s;
+            if (s < 2u) ActIncNonIgnore(st, b);
             fnFree(cur);
             cur = nxt;
         }
@@ -6427,6 +8853,8 @@ static ActivePairState* ActCreateStateAndMigrate(void* tbl)
     return st;
 }
 
+static void ActCompactTombstones(ActivePairState* st);
+
 static void* __fastcall ActPairInsert(void* tbl, void* /*edx*/, const void* pairData)
 {
     DWORD* hdr = (DWORD*)tbl;
@@ -6441,18 +8869,38 @@ static void* __fastcall ActPairInsert(void* tbl, void* /*edx*/, const void* pair
     }
 
     if (st) {
-        if (!ActEnsureCapacity(st, st->count + 1u)) return NULL;
+        if (st->count >= st->capacity && st->tombstones > 0u && st->iterDepth == 0u) {
+            ActCompactTombstones(st);
+        }
+        if (!ActEnsureCapacity(st, st->count + 1u)) {
+            Log("Feature16 FATAL: ActivePairOpt capacity/commit failed (count=%u, cap=%u, max=%u); failing fast to match vanilla OOM",
+                st->count, st->capacity, ACT_MAX_NODES);
+            RaiseException(STATUS_NO_MEMORY, EXCEPTION_NONCONTINUABLE, 0, NULL);
+            return NULL;
+        }
         DWORD idx = st->count++;
         ActivePairNode* dst = &st->nodes[idx];
         memcpy(dst, pairData, 0x2C);
         DWORD h = ActPairHash(dst->idA, dst->idB);
+        DWORD origB = ((dst->idA << 16) + dst->idB) % ACT_ORIG_BUCKETS;
         DWORD oldHead = st->buckets[h];
         dst->prevInHash = ACT_NONE;
         dst->nextInHash = oldHead;
-        dst->hashBucket = h;
+        dst->hashBucket = (WORD)h;
+        dst->origBucket = (WORD)origB;
         if (oldHead != ACT_NONE) st->nodes[oldHead].prevInHash = idx;
         st->buckets[h] = idx;
-        st->states[idx] = (dst->state <= 2u) ? (BYTE)dst->state : 0u;
+
+        // Push to head of origHeads[origB] (exact vanilla head-insert order)
+        DWORD oldOrigHead = st->origHeads[origB];
+        dst->prevInOrig = ACT_NONE;
+        st->origLinks[idx].nextInOrig = oldOrigHead;
+        if (oldOrigHead != ACT_NONE) st->nodes[oldOrigHead].prevInOrig = idx;
+        st->origHeads[origB] = idx;
+
+        BYTE s = (dst->state <= 2u) ? (BYTE)dst->state : 0u;
+        st->origLinks[idx].state = s;
+        if (s < 2u) ActIncNonIgnore(st, origB);
         return dst;
     }
 
@@ -6490,9 +8938,17 @@ static void __fastcall ActPairRemove(void* tbl, void* /*edx*/, const void* pairK
         while (idx != ACT_NONE) {
             ActivePairNode* n = &st->nodes[idx];
             if (n->idA == id1 && n->idB == id2) {
+                DWORD origB = n->origBucket;
+                BYTE oldSt = st->origLinks[idx].state;
+                DWORD nxtOrig = st->origLinks[idx].nextInOrig;
+                ActAdvanceIterCursors(st, idx, nxtOrig);
                 ActUnlinkHash(st, idx);
-                if (st->iterating) {
-                    st->states[idx] = 3u;
+                ActUnlinkOrig(st, idx);
+                if (oldSt < 2u) {
+                    ActDecNonIgnore(st, origB);
+                }
+                if (st->iterDepth > 0u) {
+                    st->origLinks[idx].state = 3u;
                     st->tombstones++;
                 } else {
                     ActSwapRemoveAt(st, idx);
@@ -6531,18 +8987,19 @@ static void __stdcall ActPairUpdateDirtyImpl(void* bp)
     DWORD* hdr = (DWORD*)tbl;
     if (hdr[0] == ACT_EXT_MAGIC0 && hdr[2] == ACT_EXT_MAGIC2) {
         ActivePairState* st = (ActivePairState*)hdr[1];
-        if (st->tombstones > 0 && !st->iterating) {
+        if (st->tombstones > 0u && st->iterDepth == 0u) {
             ActCompactTombstones(st);
         }
         ActivePairNode* nodes = st->nodes;
-        BYTE* states = st->states;
+        ActOrigLink* links = st->origLinks;
         DWORD i = 0;
         while (i < st->count) {
             if (i + 4u < st->count) {
                 _mm_prefetch((const char*)nodes[i + 4u].bodyA, _MM_HINT_T0);
                 _mm_prefetch((const char*)nodes[i + 4u].bodyB, _MM_HINT_T0);
             }
-            if (states[i] == 3u) { i++; continue; }
+            BYTE s = links[i].state;
+            if (s == 3u) { i++; continue; }
             DWORD* bA = (DWORD*)nodes[i].bodyA;
             DWORD* bB = (DWORD*)nodes[i].bodyB;
             if (bA[5] == 0 && bB[5] == 0) {
@@ -6550,9 +9007,16 @@ static void __stdcall ActPairUpdateDirtyImpl(void* bp)
                 continue;
             }
             if (bA[1] == 0 || bB[1] == 0) {
+                DWORD origB = nodes[i].origBucket;
+                DWORD nxtOrig = links[i].nextInOrig;
+                ActAdvanceIterCursors(st, i, nxtOrig);
                 ActUnlinkHash(st, i);
-                if (st->iterating) {
-                    states[i] = 3u;
+                ActUnlinkOrig(st, i);
+                if (s < 2u) {
+                    ActDecNonIgnore(st, origB);
+                }
+                if (st->iterDepth > 0u) {
+                    links[i].state = 3u;
                     st->tombstones++;
                     i++;
                 } else {
@@ -6560,8 +9024,11 @@ static void __stdcall ActPairUpdateDirtyImpl(void* bp)
                 }
                 continue;
             }
+            if (s == 2u) {
+                ActIncNonIgnore(st, nodes[i].origBucket);
+            }
             nodes[i].state = 0;
-            states[i] = 0;
+            links[i].state = 0;
             i++;
         }
         return;
@@ -6621,84 +9088,106 @@ static void __fastcall ActPairProcessCollisions(void* bp, void* /*edx*/)
     DWORD* hdr = (DWORD*)tbl;
     if (hdr[0] == ACT_EXT_MAGIC0 && hdr[2] == ACT_EXT_MAGIC2) {
         ActivePairState* st = (ActivePairState*)hdr[1];
-        bool prevIter = st->iterating;
-        st->iterating = true;
+        DWORD snapClearGen = st->clearGen;
+        DWORD myDepth = st->iterDepth++;
+        DWORD localIterNext = ACT_NONE;
+        DWORD* curNextSlot = (myDepth < ACT_MAX_ITER_STACK) ? &st->iterNextStack[myDepth] : &localIterNext;
+        *curNextSlot = ACT_NONE;
 
         ActivePairNode* nodes = st->nodes;
-        BYTE* states = st->states;
-        const __m128i vIgnore = _mm_set1_epi8(2);
-        DWORD i = 0;
-        while (i < st->count) {
-            while (i + 16u <= st->count &&
-                   _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i*)(states + i)), vIgnore)) == 0xFFFF) {
-                i += 16u;
-            }
-            while (i + 4u <= st->count) {
-                DWORD w4;
-                memcpy(&w4, states + i, sizeof(w4));
-                if (w4 != 0x02020202u) break;
-                i += 4u;
-            }
-            if (i >= st->count) break;
-            BYTE s = states[i];
-            if (s >= 2u) { i++; continue; }
+        ActOrigLink* links = st->origLinks;
 
-            if (i + 2u < st->count) {
-                _mm_prefetch((const char*)&nodes[i + 2u], _MM_HINT_T0);
-            }
-            ActivePairNode* n = &nodes[i];
-            DWORD* bA = (DWORD*)n->bodyA;
-            DWORD* bB = (DWORD*)n->bodyB;
-            void* objA = (void*)bA[1];
-            if (!objA) { i++; continue; }
-            void* objB = (void*)bB[1];
-            if (!objB) { i++; continue; }
+        for (DWORD w = 0; w < ACT_MASK_WORDS && st->clearGen == snapClearGen; w++) {
+            DWORD bitStart = 0;
+            while (bitStart < 32u && st->clearGen == snapClearGen) {
+                DWORD mask = st->activeBucketMask[w] & (~0u << bitStart);
+                if (!mask) break;
+                unsigned long bit = 0;
+                _BitScanForward(&bit, mask);
+                DWORD b = (w << 5) + (DWORD)bit;
+                bitStart = (DWORD)bit + 1u;
+                if (b >= ACT_ORIG_BUCKETS) break;
 
-            if (s == 0u) {
-                DWORD* vtB = *(DWORD**)objB;
-                void* otherB = ((PFN_VGetObj)vtB[3])(objB, NULL);
-                DWORD* vtA = *(DWORD**)objA;
-                BYTE hit = ((PFN_VCheckCollide)vtA[8])(objA, NULL, otherB, n->pos, n->normal);
-                if (states[i] == 3u) { i++; continue; }
-                DWORD newSt = hit ? 1u : 2u;
-                n->state = newSt;
-                states[i] = (BYTE)newSt;
-                if (newSt == 2u) { i++; continue; }
-                bA = (DWORD*)n->bodyA;
-                bB = (DWORD*)n->bodyB;
-                objA = (void*)bA[1];
-                objB = (void*)bB[1];
-                if (!objA || !objB) { i++; continue; }
-            }
+                DWORD idx = st->origHeads[b];
+                while (idx != ACT_NONE && st->clearGen == snapClearGen) {
+                    ActOrigLink lnk = links[idx];
+                    DWORD nxt = lnk.nextInOrig;
+                    *curNextSlot = nxt;
+                    if (nxt != ACT_NONE) {
+                        _mm_prefetch((const char*)&links[nxt], _MM_HINT_T0);
+                    }
+                    BYTE s = lnk.state;
+                    if (s >= 2u) {
+                        idx = *curNextSlot;
+                        continue;
+                    }
+                    if (nxt != ACT_NONE && links[nxt].state < 2u) {
+                        _mm_prefetch((const char*)&nodes[nxt], _MM_HINT_T0);
+                    }
+                    ActivePairNode* n = &nodes[idx];
+                    DWORD* bA = (DWORD*)n->bodyA;
+                    DWORD* bB = (DWORD*)n->bodyB;
+                    void* objA = (void*)bA[1];
+                    if (!objA) { idx = *curNextSlot; continue; }
+                    void* objB = (void*)bB[1];
+                    if (!objB) { idx = *curNextSlot; continue; }
 
-            {
-                DWORD* vtB = *(DWORD**)objB;
-                void* otherB = ((PFN_VGetObj)vtB[3])(objB, NULL);
-                DWORD* vtA = *(DWORD**)objA;
-                ((PFN_VOnCollide)vtA[9])(objA, NULL, otherB, n->pos, n->normal);
+                    if (s == 0u) {
+                        DWORD* vtB = *(DWORD**)objB;
+                        void* otherB = ((PFN_VGetObj)vtB[3])(objB, NULL);
+                        DWORD* vtA = *(DWORD**)objA;
+                        BYTE hit = ((PFN_VCheckCollide)vtA[8])(objA, NULL, otherB, n->pos, n->normal);
+                        if (st->clearGen != snapClearGen) break;
+                        DWORD newSt = hit ? 1u : 2u;
+                        n->state = newSt;
+                        if (links[idx].state != 3u) {
+                            links[idx].state = (BYTE)newSt;
+                            if (newSt == 2u) {
+                                ActDecNonIgnore(st, b);
+                            }
+                        }
+                        if (newSt == 2u) {
+                            idx = *curNextSlot;
+                            continue;
+                        }
+                        bA = (DWORD*)n->bodyA;
+                        bB = (DWORD*)n->bodyB;
+                        objA = (void*)bA[1];
+                        objB = (void*)bB[1];
+                        if (!objA || !objB) { idx = *curNextSlot; continue; }
+                    }
+
+                    {
+                        DWORD* vtB = *(DWORD**)objB;
+                        void* otherB = ((PFN_VGetObj)vtB[3])(objB, NULL);
+                        DWORD* vtA = *(DWORD**)objA;
+                        ((PFN_VOnCollide)vtA[9])(objA, NULL, otherB, n->pos, n->normal);
+                    }
+                    if (st->clearGen != snapClearGen) break;
+                    bA = (DWORD*)n->bodyA;
+                    bB = (DWORD*)n->bodyB;
+                    objA = (void*)bA[1];
+                    objB = (void*)bB[1];
+                    if (!objA || !objB) { idx = *curNextSlot; continue; }
+                    {
+                        const float negZero = -0.0f;
+                        float negNormal[3];
+                        negNormal[0] = negZero - n->normal[0];
+                        negNormal[1] = negZero - n->normal[1];
+                        negNormal[2] = negZero - n->normal[2];
+                        DWORD* vtA = *(DWORD**)objA;
+                        void* otherA = ((PFN_VGetObj)vtA[3])(objA, NULL);
+                        DWORD* vtB = *(DWORD**)objB;
+                        ((PFN_VOnCollide)vtB[9])(objB, NULL, otherA, n->pos, negNormal);
+                    }
+                    idx = *curNextSlot;
+                }
+                *curNextSlot = ACT_NONE;
             }
-            if (states[i] == 3u) { i++; continue; }
-            bA = (DWORD*)n->bodyA;
-            bB = (DWORD*)n->bodyB;
-            objA = (void*)bA[1];
-            objB = (void*)bB[1];
-            if (!objA || !objB) { i++; continue; }
-            {
-                const float negZero = -0.0f;
-                float negNormal[3];
-                negNormal[0] = negZero - n->normal[0];
-                negNormal[1] = negZero - n->normal[1];
-                negNormal[2] = negZero - n->normal[2];
-                DWORD* vtA = *(DWORD**)objA;
-                void* otherA = ((PFN_VGetObj)vtA[3])(objA, NULL);
-                DWORD* vtB = *(DWORD**)objB;
-                ((PFN_VOnCollide)vtB[9])(objB, NULL, otherA, n->pos, negNormal);
-            }
-            i++;
         }
 
-        st->iterating = prevIter;
-        if (!prevIter && st->tombstones > 0) {
+        *curNextSlot = ACT_NONE;
+        if (--st->iterDepth == 0u && st->tombstones > 0u) {
             ActCompactTombstones(st);
         }
         return;
@@ -6760,6 +9249,11 @@ static void __fastcall ActPairClear(void* tbl, void* /*edx*/)
     DWORD* hdr = (DWORD*)tbl;
     if (hdr[0] == ACT_EXT_MAGIC0 && hdr[2] == ACT_EXT_MAGIC2) {
         ActivePairState* st = (ActivePairState*)hdr[1];
+        st->clearGen++;
+        memset(st->iterNextStack, 0xFF, sizeof(st->iterNextStack));
+        memset(st->origHeads, 0xFF, sizeof(st->origHeads));
+        memset(st->nonIgnoreCount, 0, sizeof(st->nonIgnoreCount));
+        memset(st->activeBucketMask, 0, sizeof(st->activeBucketMask));
         memset(st->buckets, 0xFF, sizeof(st->buckets));
         st->count = 0;
         st->tombstones = 0;
@@ -6788,7 +9282,7 @@ static void __fastcall ActPairDestroy(void* tbl, void* /*edx*/)
         ActivePairState* st = (ActivePairState*)hdr[1];
         if (st) {
             if (st->nodes) VirtualFree(st->nodes, 0, MEM_RELEASE);
-            if (st->states) VirtualFree(st->states, 0, MEM_RELEASE);
+            if (st->origLinks) VirtualFree(st->origLinks, 0, MEM_RELEASE);
             VirtualFree(st, 0, MEM_RELEASE);
         }
         hdr[0] = 0;
@@ -6814,6 +9308,497 @@ static void __fastcall ActPairDestroy(void* tbl, void* /*edx*/)
         fl = nxt;
     }
     *freelistPtr = NULL;
+}
+
+// ---------------------------------------------------------------------------
+// Feature 29: AIGroupOpt v2 (Retail-1.12 bit-exact O(1) AIGroup::remove +
+//             O(1) size==1 check in 0x008150E0)
+//   - Compact dynamic open-addressing map (4096 initial slots = 48KB L2-resident
+//     static buffer, auto-growing x2 via VirtualAlloc up to 131072 slots;
+//     process-lifetime retention, never freed in DLL_PROCESS_DETACH)
+//   - Tombstone-free Knuth Algorithm R backward-shift deletion with unbounded
+//     linear-probe lookup & shift; unified OOM / MAX_CAP clear guarantees <50%
+//     load factor at all times (provable termination, zero stale probe-cap hits)
+//   - Zero-LOCK owner-thread fast path via __readfsdword(0x24) + permanent
+//     one-way g_aiGrpDisabled latch (if ever re-enabled in future, MUST clear
+//     map first); non-owner threads never touch g_aiGrpMap
+//   - Inline Object::leaveGroup (0x006DDED0, 29B verified) fast check:
+//     skip when [obj+0x238]==NULL, direct clear when ==grp, TLS-guarded call
+//     when !=grp; thin pass-through HookedAIGroupDtor eliminates O(N^2) dtor
+//     pre-purge fallbacks
+// ---------------------------------------------------------------------------
+static const DWORD AIGRP_INIT_CAP = 4096u;
+static const DWORD AIGRP_MAX_CAP  = 131072u;
+
+struct AIGrpSlot {
+    void* grp;
+    void* obj;
+    void* node;
+};
+
+static AIGrpSlot  g_aiGrpInitBuf[AIGRP_INIT_CAP];
+static AIGrpSlot* g_aiGrpMap  = g_aiGrpInitBuf;
+static DWORD      g_aiGrpCap  = AIGRP_INIT_CAP;
+static DWORD      g_aiGrpMask = AIGRP_INIT_CAP - 1u;
+static DWORD      g_aiGrpLive = 0;
+// Permanent one-way disable latch (never reset to 0 without clearing g_aiGrpMap).
+static volatile LONG g_aiGrpDisabled = 0;
+// Step 2H (v3): enabled only after full-body signature verification of pAdd/pEnter/pRemove + all 3 hooks installed.
+static bool g_aiGrpReuseEnabled = false;
+
+__declspec(thread) static void* tls_aiGrpReenterGrp = NULL;
+__declspec(thread) static void* tls_aiGrpReenterObj = NULL;
+
+typedef void (__thiscall *PFN_AIGroupAdd)(void* grp, void* obj);
+typedef BYTE (__thiscall *PFN_AIGroupRemove)(void* grp, void* obj);
+typedef void (__thiscall *PFN_AIGroupDtor)(void* grp);
+typedef void (__thiscall *PFN_ObjLeaveGroup)(void* obj);
+typedef void (__thiscall *PFN_AIGroupOnEmpty)(void* mgr, void* grp);
+
+static PFN_AIGroupAdd    g_origAIGroupAdd    = NULL;
+static PFN_AIGroupRemove g_origAIGroupRemove = NULL;
+static PFN_AIGroupDtor   g_origAIGroupDtor   = NULL;
+static PFN_ObjLeaveGroup g_pfnObjLeaveGroup  = NULL;
+
+static __declspec(noinline) bool AIGrpEnterSlow(DWORD tid)
+{
+    for (;;) {
+        if (g_aiGrpDisabled) return false;
+        DWORD owner = g_aiGrpOwnerTid;
+        if (owner == tid) return true;
+        if (owner == 0) {
+            InterlockedCompareExchange((volatile LONG*)&g_aiGrpOwnerTid, (LONG)tid, 0);
+            continue;
+        }
+        InterlockedIncrement(&g_aiGrpNonOwnerCalls);
+        InterlockedExchange(&g_aiGrpDisabled, 1);
+        return false;
+    }
+}
+
+static __forceinline bool AIGrpOwnerFast()
+{
+    if (g_aiGrpDisabled) return false;
+    DWORD tid = __readfsdword(0x24);
+    if (tid == g_aiGrpOwnerTid) return true;
+    return AIGrpEnterSlow(tid);
+}
+
+// Returns full unmasked 32-bit hash; callers apply & g_aiGrpMask (or & newMask).
+static __forceinline DWORD AIGrpHash(void* grp, void* obj)
+{
+    DWORD a = (DWORD)(uintptr_t)grp;
+    DWORD b = (DWORD)(uintptr_t)obj;
+    DWORD h = (a * 0x9E3779B1u) ^ (b * 0x85EBCA77u);
+    h ^= h >> 16;
+    h *= 0x21F0AAADu;
+    h ^= h >> 15;
+    return h;
+}
+
+static __declspec(noinline) void AIGrpMapGrowOrClear()
+{
+    if (g_aiGrpCap < AIGRP_MAX_CAP) {
+        DWORD newCap = g_aiGrpCap * 2u;
+        SIZE_T bytes = (SIZE_T)newCap * sizeof(AIGrpSlot);
+        AIGrpSlot* newMap = (AIGrpSlot*)VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (newMap) {
+            DWORD newMask = newCap - 1u;
+            AIGrpSlot* oldMap = g_aiGrpMap;
+            DWORD oldCap = g_aiGrpCap;
+            for (DWORD i = 0; i < oldCap; i++) {
+                void* g = oldMap[i].grp;
+                if (g != NULL) {
+                    DWORD idx = AIGrpHash(g, oldMap[i].obj) & newMask;
+                    while (newMap[idx].grp != NULL) {
+                        idx = (idx + 1u) & newMask;
+                    }
+                    newMap[idx] = oldMap[i];
+                }
+            }
+            g_aiGrpMap  = newMap;
+            g_aiGrpCap  = newCap;
+            g_aiGrpMask = newMask;
+            if (oldMap != g_aiGrpInitBuf) {
+                VirtualFree(oldMap, 0, MEM_RELEASE);
+            }
+            return;
+        }
+    }
+    // OOM or reached AIGRP_MAX_CAP: clear table so load factor stays < 50% (bit-exact fallback).
+    memset(g_aiGrpMap, 0, (SIZE_T)g_aiGrpCap * sizeof(AIGrpSlot));
+    g_aiGrpLive = 0;
+    ++g_aiGrpClears;
+}
+
+static void AIGrpMapPut(void* grp, void* obj, void* node)
+{
+    if (!grp || !obj || !node) return;
+    DWORD mask = g_aiGrpMask;
+    AIGrpSlot* map = g_aiGrpMap;
+    DWORD idx = AIGrpHash(grp, obj) & mask;
+    for (;;) {
+        void* g = map[idx].grp;
+        if (g == NULL) break;
+        if (g == grp && map[idx].obj == obj) {
+            map[idx].node = node;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    if ((g_aiGrpLive + 1u) * 2u > g_aiGrpCap) {
+        AIGrpMapGrowOrClear();
+        mask = g_aiGrpMask;
+        map  = g_aiGrpMap;
+        idx  = AIGrpHash(grp, obj) & mask;
+        while (map[idx].grp != NULL) {
+            idx = (idx + 1u) & mask;
+        }
+    }
+    map[idx].grp  = grp;
+    map[idx].obj  = obj;
+    map[idx].node = node;
+    g_aiGrpLive++;
+}
+
+static void* AIGrpMapTake(void* grp, void* obj)
+{
+    if (!grp || !obj) return NULL;
+    DWORD mask = g_aiGrpMask;
+    AIGrpSlot* map = g_aiGrpMap;
+    DWORD idx = AIGrpHash(grp, obj) & mask;
+    for (;;) {
+        void* g = map[idx].grp;
+        if (g == NULL) return NULL;
+        if (g == grp && map[idx].obj == obj) {
+            void* node = map[idx].node;
+            g_aiGrpLive--;
+            // Knuth Algorithm R backward-shift deletion (no tombstones).
+            DWORD hole = idx;
+            DWORD cur  = (hole + 1u) & mask;
+            while (map[cur].grp != NULL) {
+                DWORD home = AIGrpHash(map[cur].grp, map[cur].obj) & mask;
+                if (((hole - home) & mask) < ((cur - home) & mask)) {
+                    map[hole] = map[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1u) & mask;
+            }
+            map[hole].grp  = NULL;
+            map[hole].obj  = NULL;
+            map[hole].node = NULL;
+            return node;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+static void* AIGrpMapFind(void* grp, void* obj)
+{
+    if (!grp || !obj) return NULL;
+    DWORD mask = g_aiGrpMask;
+    AIGrpSlot* map = g_aiGrpMap;
+    DWORD idx = AIGrpHash(grp, obj) & mask;
+    for (;;) {
+        void* g = map[idx].grp;
+        if (g == NULL) return NULL;
+        if (g == grp && map[idx].obj == obj) {
+            return map[idx].node;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+static void __fastcall HookedAIGroupAdd(void* grp, void* /*edx*/, void* obj)
+{
+    if (!grp || !AIGrpOwnerFast()) {
+        g_origAIGroupAdd(grp, obj);
+        return;
+    }
+    BYTE* sentinel = (BYTE*)grp + 4;
+    if (g_aiGrpReuseEnabled && obj && !g_aiGrpDisabled && *(void**)((BYTE*)obj + 0x374) != NULL) {
+        void* oldGrp = *(void**)((BYTE*)obj + 0x238);
+        if (oldGrp == grp) {
+            // Case A: Same-group re-add -> in-place move-to-tail (zero alloc/free/map-write).
+            void* node = AIGrpMapFind(grp, obj);
+            if (node && node != (void*)sentinel) {
+                void* nxt  = *(void**)((BYTE*)node + 0);
+                void* prv  = *(void**)((BYTE*)node + 4);
+                void* nObj = *(void**)((BYTE*)node + 8);
+                if (nObj == obj && nxt && prv &&
+                    *(void**)((BYTE*)nxt + 4) == node &&
+                    *(void**)((BYTE*)prv + 0) == node) {
+                    if (nxt != (void*)sentinel) {
+                        *(void**)((BYTE*)prv + 0) = nxt;
+                        *(void**)((BYTE*)nxt + 4) = prv;
+                        void* tail = *(void**)(sentinel + 4);
+                        *(void**)((BYTE*)node + 0) = (void*)sentinel;
+                        *(void**)((BYTE*)node + 4) = tail;
+                        *(void**)((BYTE*)tail + 0) = node;
+                        *(void**)(sentinel + 4)    = node;
+                    }
+                    *((BYTE*)grp + 0x14) = 1;
+                    ++g_aiGrpSameHits;
+                    return;
+                }
+            }
+        } else if (oldGrp != NULL) {
+            // Case B: Cross-group move -> reuse oldGrp's 12B node directly at tail of grp.
+            void* node = AIGrpMapTake(oldGrp, obj);
+            if (node) {
+                BYTE* oldSentinel = (BYTE*)oldGrp + 4;
+                if (node != (void*)oldSentinel) {
+                    void* nxt  = *(void**)((BYTE*)node + 0);
+                    void* prv  = *(void**)((BYTE*)node + 4);
+                    void* nObj = *(void**)((BYTE*)node + 8);
+                    if (nObj == obj && nxt && prv &&
+                        *(void**)((BYTE*)nxt + 4) == node &&
+                        *(void**)((BYTE*)prv + 0) == node) {
+                        // Unlink from oldGrp
+                        *(void**)((BYTE*)prv + 0) = nxt;
+                        *(void**)((BYTE*)nxt + 4) = prv;
+
+                        // Append reused node to tail of grp (node+8 remains obj)
+                        void* tail = *(void**)(sentinel + 4);
+                        *(void**)((BYTE*)node + 0) = (void*)sentinel;
+                        *(void**)((BYTE*)node + 4) = tail;
+                        *(void**)((BYTE*)tail + 0) = node;
+                        *(void**)(sentinel + 4)    = node;
+
+                        AIGrpMapPut(grp, obj, node);
+
+                        // Exact 0x006FCD20 + 0x00815020 side-effect order
+                        *(void**)((BYTE*)obj + 0x238) = NULL;
+                        *((BYTE*)oldGrp + 0x14) = 1;
+                        if (*(void**)oldSentinel == (void*)oldSentinel) {
+                            const Phase5Addrs* p5 = g_addr->p5;
+                            void* mgr = *(void**)(uintptr_t)p5->theAIVA;
+                            ((PFN_AIGroupOnEmpty)(uintptr_t)p5->aiGroupOnEmptyVA)(mgr, oldGrp);
+                            // oldGrp may be freed by onEmpty; zero deref after this.
+                        }
+                        *(void**)((BYTE*)obj + 0x238) = grp;
+                        *((BYTE*)grp + 0x14) = 1;
+                        ++g_aiGrpMoveHits;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    void* prevTail = *(void**)((BYTE*)grp + 8);
+    g_origAIGroupAdd(grp, obj);
+    if (obj && !g_aiGrpDisabled) {
+        void* newTail = *(void**)((BYTE*)grp + 8);
+        if (newTail != prevTail && newTail != (void*)sentinel && *(void**)((BYTE*)newTail + 8) == obj) {
+            AIGrpMapPut(grp, obj, newTail);
+        }
+    }
+}
+
+static BYTE __fastcall HookedAIGroupRemove(void* grp, void* /*edx*/, void* obj)
+{
+    if (!grp || !obj || !AIGrpOwnerFast()) {
+        return g_origAIGroupRemove(grp, obj);
+    }
+    if (grp == tls_aiGrpReenterGrp && obj == tls_aiGrpReenterObj) {
+        ++g_aiGrpReenterHits;
+        return 0;
+    }
+
+    void* node = AIGrpMapTake(grp, obj);
+    if (node) {
+        BYTE* sentinel = (BYTE*)grp + 4;
+        if (node != (void*)sentinel) {
+            void* nxt  = *(void**)((BYTE*)node + 0);
+            void* prv  = *(void**)((BYTE*)node + 4);
+            void* nObj = *(void**)((BYTE*)node + 8);
+            if (nObj == obj && nxt && prv &&
+                *(void**)((BYTE*)nxt + 4) == node &&
+                *(void**)((BYTE*)prv + 0) == node) {
+                *(void**)((BYTE*)prv + 0) = nxt;
+                *(void**)((BYTE*)nxt + 4) = prv;
+
+                ((PFN_EngineFree)(g_addr->engineFreeVA))(node);
+
+                void* objGrp = *(void**)((BYTE*)obj + 0x238);
+                if (objGrp == grp) {
+                    *(void**)((BYTE*)obj + 0x238) = NULL;
+                } else if (objGrp != NULL) {
+                    void* prevGrp = tls_aiGrpReenterGrp;
+                    void* prevObj = tls_aiGrpReenterObj;
+                    tls_aiGrpReenterGrp = grp;
+                    tls_aiGrpReenterObj = obj;
+                    g_pfnObjLeaveGroup(obj);
+                    tls_aiGrpReenterGrp = prevGrp;
+                    tls_aiGrpReenterObj = prevObj;
+                }
+
+                *((BYTE*)grp + 0x14) = 1;
+                ++g_aiGrpFastHits;
+
+                if (*(void**)sentinel == (void*)sentinel) {
+                    const Phase5Addrs* p5 = g_addr->p5;
+                    void* mgr = *(void**)(uintptr_t)p5->theAIVA;
+                    ((PFN_AIGroupOnEmpty)(uintptr_t)p5->aiGroupOnEmptyVA)(mgr, grp);
+                    return 1; // grp may be freed by onEmpty; zero deref after this.
+                }
+                return 0;
+            }
+        }
+    }
+
+    ++g_aiGrpFallbacks;
+    return g_origAIGroupRemove(grp, obj);
+}
+
+static void __fastcall HookedAIGroupDtor(void* grp, void* /*edx*/)
+{
+    // Thin pass-through: ~AIGroup calls leaveGroup -> HookedAIGroupRemove,
+    // which naturally pops every non-NULL key from g_aiGrpMap in O(1).
+    g_origAIGroupDtor(grp);
+}
+
+static void InstallAIGroupOpt(BYTE* exe)
+{
+    if (!g_addr->p5 || g_peStamp != g_addr->timeDateStamp || !g_addr->p5->aiGroupAddRva) return;
+    const Phase5Addrs* p5 = g_addr->p5;
+
+    BYTE* pAdd    = exe + p5->aiGroupAddRva;
+    BYTE* pRemove = exe + p5->aiGroupRemoveRva;
+    BYTE* pDtor   = exe + p5->aiGroupDtorRva;
+    BYTE* pLeave  = exe + p5->objLeaveGroupRva;
+    BYTE* pEnter  = exe + p5->objEnterGroupRva;
+    BYTE* pSize1  = exe + p5->aiGroupSize1Rva;
+    BYTE* pKindOf = exe + p5->objKindOfMaskRva;
+
+    static const BYTE expAdd[5]    = { 0x83, 0xEC, 0x24, 0x53, 0x57 };
+    static const BYTE expRemove[5] = { 0x53, 0x8B, 0x5C, 0x24, 0x08 };
+    static const BYTE expDtor[7]   = { 0x53, 0x56, 0x8B, 0xD9, 0x8B, 0x43, 0x04 };
+    static const BYTE expLeave[29] = {
+        0x8B, 0xC1, 0x8B, 0x88, 0x38, 0x02, 0x00, 0x00, 0x85, 0xC9,
+        0x74, 0x10, 0x50, 0xC7, 0x80, 0x38, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xE8, 0x34, 0x71, 0x13, 0x00, 0xC3
+    };
+    static const BYTE expAddFull[182] = {
+        0x83, 0xEC, 0x24, 0x53, 0x57, 0x8B, 0x7C, 0x24, 0x30, 0x85, 0xFF, 0x8B,
+        0xD9, 0x0F, 0x84, 0x9B, 0x00, 0x00, 0x00, 0x33, 0xC0, 0x8B, 0xC8, 0x8B,
+        0xD0, 0x89, 0x44, 0x24, 0x10, 0x89, 0x44, 0x24, 0x18, 0x89, 0x44, 0x24,
+        0x1C, 0x89, 0x44, 0x24, 0x20, 0x89, 0x44, 0x24, 0x24, 0x89, 0x44, 0x24,
+        0x28, 0x0D, 0x00, 0x02, 0x00, 0x00, 0x81, 0xCA, 0x00, 0x00, 0x00, 0x02,
+        0x81, 0xC9, 0x00, 0x00, 0x00, 0x08, 0x83, 0xBF, 0x74, 0x03, 0x00, 0x00,
+        0x00, 0x89, 0x44, 0x24, 0x08, 0x89, 0x54, 0x24, 0x14, 0x89, 0x4C, 0x24,
+        0x0C, 0x75, 0x10, 0x8D, 0x44, 0x24, 0x08, 0x50, 0x8B, 0xCF, 0xE8, 0x9D,
+        0xDE, 0xFB, 0xFF, 0x84, 0xC0, 0x74, 0x47, 0x56, 0x68, 0xD1, 0x00, 0x00,
+        0x00, 0x68, 0xD8, 0x5F, 0xBD, 0x00, 0x6A, 0x00, 0x6A, 0x00, 0x68, 0xCC,
+        0x5F, 0xBD, 0x00, 0x6A, 0x0C, 0x8D, 0x73, 0x04, 0xE8, 0x9B, 0x51, 0xBF,
+        0xFF, 0x8D, 0x48, 0x08, 0x83, 0xC4, 0x18, 0x85, 0xC9, 0x74, 0x02, 0x89,
+        0x39, 0x89, 0x30, 0x8B, 0x4E, 0x04, 0x89, 0x48, 0x04, 0x8B, 0x56, 0x04,
+        0x89, 0x02, 0x53, 0x8B, 0xCF, 0x89, 0x46, 0x04, 0xE8, 0xB7, 0xB4, 0xED,
+        0xFF, 0xC6, 0x43, 0x14, 0x01, 0x5E, 0x5F, 0x5B, 0x83, 0xC4, 0x24, 0xC2,
+        0x04, 0x00
+    };
+    static const BYTE expEnterFull[57] = {
+        0x56, 0x8B, 0xF1, 0x8B, 0x8E, 0x38, 0x02, 0x00, 0x00, 0x85, 0xC9, 0x74,
+        0x1E, 0x56, 0xC7, 0x86, 0x38, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xE8, 0xE3, 0x82, 0x11, 0x00, 0x8B, 0x44, 0x24, 0x08, 0x89, 0x86, 0x38,
+        0x02, 0x00, 0x00, 0x5E, 0xC2, 0x04, 0x00, 0x8B, 0x4C, 0x24, 0x08, 0x89,
+        0x8E, 0x38, 0x02, 0x00, 0x00, 0x5E, 0xC2, 0x04, 0x00
+    };
+    static const BYTE expRemoveFull[106] = {
+        0x53, 0x8B, 0x5C, 0x24, 0x08, 0x56, 0x57, 0x8B, 0xF9, 0x8B, 0x47, 0x04,
+        0x8D, 0x77, 0x04, 0x3B, 0xC6, 0x74, 0x4F, 0x39, 0x58, 0x08, 0x74, 0x06,
+        0x8B, 0x00, 0x3B, 0xC6, 0x75, 0xF5, 0x3B, 0xC6, 0x74, 0x40, 0x8B, 0x00,
+        0x8B, 0x40, 0x04, 0x8B, 0x48, 0x04, 0x8B, 0x10, 0x89, 0x11, 0x8B, 0x08,
+        0x8B, 0x50, 0x04, 0x50, 0x89, 0x51, 0x04, 0xE8, 0xD4, 0x17, 0xC0, 0xFF,
+        0x83, 0xC4, 0x04, 0x8B, 0xCB, 0xE8, 0x6A, 0x8E, 0xEC, 0xFF, 0xC6, 0x47,
+        0x14, 0x01, 0x39, 0x36, 0x75, 0x14, 0x8B, 0x0D, 0x08, 0x89, 0xCE, 0x00,
+        0x57, 0xE8, 0x76, 0xE9, 0xFF, 0xFF, 0xB0, 0x01, 0x5F, 0x5E, 0x5B, 0xC2,
+        0x04, 0x00, 0x5F, 0x5E, 0x32, 0xC0, 0x5B, 0xC2, 0x04, 0x00
+    };
+    static const BYTE expSize1[29] = {
+        0x8B, 0x06, 0x33, 0xD2, 0x3B, 0xC6, 0x74, 0x15,
+        0x8D, 0xA4, 0x24, 0x00, 0x00, 0x00, 0x00, 0x8B,
+        0x00, 0x83, 0xC2, 0x01, 0x3B, 0xC6, 0x75, 0xF7,
+        0x83, 0xFA, 0x01, 0x74, 0x13
+    };
+    static const BYTE patchSize1[29] = {
+        0x8B, 0x06,       // mov eax, [esi]
+        0x3B, 0xC6,       // cmp eax, esi
+        0x74, 0x17,       // je  0x81514E
+        0x39, 0x30,       // cmp [eax], esi
+        0x74, 0x26,       // je  0x815161
+        0xEB, 0x11,       // jmp 0x81514E
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+    };
+
+    bool okLeave =
+        RangeReadable((DWORD)(uintptr_t)pLeave, sizeof(expLeave)) &&
+        memcmp(pLeave, expLeave, 23) == 0 &&
+        CheckRel32Target(pLeave + 23, pRemove) &&
+        pLeave[28] == expLeave[28];
+
+    if (!RangeReadable((DWORD)(uintptr_t)pAdd, sizeof(expAdd)) || memcmp(pAdd, expAdd, sizeof(expAdd)) != 0 ||
+        !RangeReadable((DWORD)(uintptr_t)pRemove, sizeof(expRemove)) || memcmp(pRemove, expRemove, sizeof(expRemove)) != 0 ||
+        !RangeReadable((DWORD)(uintptr_t)pDtor, sizeof(expDtor)) || memcmp(pDtor, expDtor, sizeof(expDtor)) != 0 ||
+        !okLeave) {
+        Log("Feature29 SKIP: AIGroupOpt prologue/leaveGroup mismatch");
+        return;
+    }
+
+    // Verify full bodies before InstallInlineHook overwrites prologues; mismatch degrades safely to v2.
+    bool okAddFull =
+        RangeReadable((DWORD)(uintptr_t)pAdd, sizeof(expAddFull)) &&
+        memcmp(pAdd, expAddFull, 94) == 0 &&
+        CheckRel32Target(pAdd + 94, pKindOf) &&
+        memcmp(pAdd + 99, expAddFull + 99, 30) == 0 &&
+        memcmp(pAdd + 133, expAddFull + 133, 31) == 0 &&
+        CheckRel32Target(pAdd + 164, pEnter) &&
+        memcmp(pAdd + 169, expAddFull + 169, sizeof(expAddFull) - 169) == 0;
+    bool okEnterFull =
+        RangeReadable((DWORD)(uintptr_t)pEnter, sizeof(expEnterFull)) &&
+        memcmp(pEnter, expEnterFull, 24) == 0 &&
+        CheckRel32Target(pEnter + 24, pRemove) &&
+        memcmp(pEnter + 29, expEnterFull + 29, sizeof(expEnterFull) - 29) == 0;
+    bool okRemoveFull =
+        RangeReadable((DWORD)(uintptr_t)pRemove, sizeof(expRemoveFull)) &&
+        memcmp(pRemove, expRemoveFull, 55) == 0 &&
+        CheckRel32Target(pRemove + 55, (const BYTE*)(uintptr_t)g_addr->engineFreeVA) &&
+        memcmp(pRemove + 60, expRemoveFull + 60, 5) == 0 &&
+        CheckRel32Target(pRemove + 65, pLeave) &&
+        memcmp(pRemove + 70, expRemoveFull + 70, 10) == 0 &&
+        *(const DWORD*)(pRemove + 80) == p5->theAIVA &&
+        pRemove[84] == expRemoveFull[84] &&
+        CheckRel32Target(pRemove + 85, (const BYTE*)(uintptr_t)p5->aiGroupOnEmptyVA) &&
+        memcmp(pRemove + 90, expRemoveFull + 90, sizeof(expRemoveFull) - 90) == 0;
+    bool sigReuseOk = okAddFull && okEnterFull && okRemoveFull;
+
+    g_pfnObjLeaveGroup = (PFN_ObjLeaveGroup)pLeave;
+    memset(g_aiGrpInitBuf, 0, sizeof(g_aiGrpInitBuf));
+    g_aiGrpMap  = g_aiGrpInitBuf;
+    g_aiGrpCap  = AIGRP_INIT_CAP;
+    g_aiGrpMask = AIGRP_INIT_CAP - 1u;
+    g_aiGrpLive = 0;
+
+    // Install dtor & remove first, then add (which populates shadow map)
+    bool okDtor = InstallInlineHook(pDtor, (void*)&HookedAIGroupDtor, 7, (void**)&g_origAIGroupDtor);
+    bool okRem  = okDtor && InstallInlineHook(pRemove, (void*)&HookedAIGroupRemove, 5, (void**)&g_origAIGroupRemove);
+    bool okAdd  = okRem  && InstallInlineHook(pAdd, (void*)&HookedAIGroupAdd, 5, (void**)&g_origAIGroupAdd);
+    g_aiGrpReuseEnabled = (sigReuseOk && okDtor && okRem && okAdd);
+
+    bool okSize1 = false;
+    if (RangeReadable((DWORD)(uintptr_t)pSize1, sizeof(expSize1)) && memcmp(pSize1, expSize1, sizeof(expSize1)) == 0) {
+        DWORD oldProt = 0;
+        if (VirtualProtect(pSize1, sizeof(patchSize1), PAGE_EXECUTE_READWRITE, &oldProt)) {
+            memcpy(pSize1, patchSize1, sizeof(patchSize1));
+            VirtualProtect(pSize1, sizeof(patchSize1), oldProt, &oldProt);
+            FlushInstructionCache(GetCurrentProcess(), pSize1, sizeof(patchSize1));
+            okSize1 = true;
+        }
+    }
+
+    Log("Feature29 installed: AIGroupOpt v3 (shadowRemove=%d reuse=%d size1=%d initCap=%u) @ %p/%p/%p",
+        (okDtor && okRem && okAdd) ? 1 : 0, g_aiGrpReuseEnabled ? 1 : 0, okSize1 ? 1 : 0, (unsigned)AIGRP_INIT_CAP, pAdd, pRemove, pDtor);
 }
 
 static void InstallActivePairOpt(BYTE* exe)
@@ -6849,7 +9834,7 @@ static void InstallActivePairOpt(BYTE* exe)
         InstallRawJmp(exe + updateRva,  (void*)&ActPairUpdateDirty,       6) &&
         InstallRawJmp(exe + procRva,    (void*)&ActPairProcessCollisions, 5) &&
         InstallRawJmp(exe + insertRva,  (void*)&ActPairInsert,           10)) {
-        Log("Feature16 installed: ActivePairOpt (65536-bucket + 64B dense array + L1 states) @ %p/%p/%p/%p",
+        Log("Feature16 installed: ActivePairOpt (65536-bucket + 64B dense + 8B SoA origLinks) @ %p/%p/%p/%p",
             exe + updateRva, exe + procRva, exe + removeRva, exe + insertRva);
     } else {
         Log("Feature16 install FAILED");
@@ -7963,8 +10948,9 @@ static DWORD WINAPI InstallerThread(LPVOID)
             InstallStateMachineFix(exe);
         }
 
-        // Feature 5: PresentWrap frame-time telemetry (also hosts LuaBench, AptCli, LanExtRule, PfOverlapOpt frame bump, CrashDiag stack guarantee & HangWatchdog heartbeat)
-        if (g_cfgPerfLog || g_cfgLuaBench || g_cfgAptCli || g_cfgLanExtRule || g_cfgPfOverlapOpt || g_cfgCrashDiag || g_cfgHangWatchdogSec > 0) {
+        // Feature 5: PresentWrap frame-time telemetry (also hosts LuaBench, AptCli, LanExtRule, Steam PfOverlapOpt frame bump, CrashDiag stack guarantee & HangWatchdog heartbeat)
+        bool needSteamPfBump = g_cfgPfOverlapOpt && (!g_addr || g_addr->isSteam);
+        if (g_cfgPerfLog || g_cfgLuaBench || g_cfgAptCli || g_cfgLanExtRule || needSteamPfBump || g_cfgCrashDiag || g_cfgHangWatchdogSec > 0) {
             InstallPresentTelemetry(exe);
         }
 
@@ -8003,9 +10989,14 @@ static DWORD WINAPI InstallerThread(LPVOID)
             InstallPathfindOverlapOpt(exe);
         }
 
-        // Feature 16: ActivePairOpt (BroadPhase Table #2 65536-bucket + dense array + L1 states)
+        // Feature 16: ActivePairOpt v2 (Deterministic BroadPhase Table #2 65536-bucket + vanilla 0x493 order)
         if (g_cfgActivePairOpt) {
             InstallActivePairOpt(exe);
+        }
+
+        // Feature 29: AIGroupOpt (O(1) AIGroup::remove shadow map + O(1) size==1 check)
+        if (g_cfgAIGroupOpt) {
+            InstallAIGroupOpt(exe);
         }
 
         // Feature 18: ObjFilterOpt (SSE2 KindOf/Status/TestObject acceleration)
@@ -8013,9 +11004,15 @@ static DWORD WINAPI InstallerThread(LPVOID)
             InstallObjFilterOpt(exe);
         }
 
+        // Feature 25: PfQueueExpand (4096-entry Path_Manager q1/q2 rings + O(1) dedup)
+        // Install before Feature 20 so Feature 20C skips patching PfQueueContains when F25 owns the queue.
+        if (g_cfgPfQueueExpand) {
+            InstallPfQueueExpand(exe);
+        }
+
         // Feature 20: AStarOpt (Phase 4C Tier 1 bit-exact OpenClear/ClosedClear/QueueDedup)
         if (g_cfgAStarOpt) {
-            InstallAStarOpt(exe);
+            InstallAStarOpt(exe, g_pfExpInstalled != 0);
         }
 
         // Feature 21: PfStrategyPoolOpt (Phase 4C Tier 2A-1 bit-exact strategy & Open Heap pool)
@@ -8023,9 +11020,43 @@ static DWORD WINAPI InstallerThread(LPVOID)
             InstallPfStrategyPoolOpt(exe);
         }
 
+        // Feature 27: GridScanOpt (circle-grid broadphase scanline linker)
+        if (g_cfgGridScanOpt) {
+            InstallGridScanOpt(exe);
+        }
+
+        // Feature 28: HeapSortOpt (inlined _Push_heap + 64-bit pair copy)
+        if (g_cfgHeapSortOpt) {
+            InstallHeapSortOpt(exe);
+        }
+
+        // Feature 30: QuadtreeQueryOpt (iterative DFS + hoisted mode + inline 80b dist)
+        if (g_cfgQuadtreeQueryOpt) {
+            InstallQuadtreeQueryOpt(exe);
+        }
+
+        // Feature 31: WeaponTargetScanOpt v2 (devirt + prefetch + all-zero early-out)
+        if (g_cfgWeaponTargetScanOpt) {
+            InstallWeaponTargetScanOpt(exe);
+        }
+
+        // Feature 32: AllyAssistTargetOpt (Object::getCurrentVictim + hoisted ai_tt[0x9C] ally loop)
+        if (g_cfgAllyAssistTargetOpt) {
+            InstallAllyAssistTargetOpt(exe);
+        }
+
+        // Feature 33: TeamIdleGroupOpt (O(1) AIGroup reuse in TeamIdleCheck @ 0x0070CAC0)
+        if (g_cfgTeamIdleGroupOpt) {
+            InstallTeamIdleGroupOpt(exe);
+        }
+
         // Feature 22: PathBackoff (Phase 4C Tier 2B-1 INI-gated congestion backoff, MP-bypassed)
         if (g_cfgPathBackoff) {
-            InstallPathBackoff(exe);
+            if (g_pfExpInstalled) {
+                Log("Feature22 SKIP: superseded by Feature25 PfQueueExpand");
+            } else {
+                InstallPathBackoff(exe);
+            }
         }
 
         // Feature 9: DesyncLog multiplayer CRC mismatch forensics + CRC ring buffer
@@ -8056,8 +11087,6 @@ static DWORD WINAPI InstallerThread(LPVOID)
 
     // Feature 10: CrashDiag + MiniDump + 32-bit VA watermark + HangWatchdog
     if (g_cfgCrashDiag) {
-        ULONG guar = 65536;
-        SetThreadStackGuarantee(&guar);
         PreloadDbgHelp();
         g_prevExceptionFilter = SetUnhandledExceptionFilter(CrashExceptionFilter);
         SIZE_T freeVa = 0, maxFree = 0;
@@ -8070,9 +11099,9 @@ static DWORD WINAPI InstallerThread(LPVOID)
         if (wd) CloseHandle(wd);
     }
 
-    Log("RA3Fix v4.4 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d astaropt=%d pfpool=%d pfbackoff=%d lanfix=%d lanext=%d actpair=%d objflt=%d audiofix=%d teamfix=%d objnull=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
+    Log("RA3Fix v4.6 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d astaropt=%d pfpool=%d pfqexp=%d(q2=%d) gscan=%d heapopt=%d pfbackoff=%d lanfix=%d lanext=%d actpair=%d aigrp=%d objflt=%d audiofix=%d teamfix=%d objnull=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
         g_addr ? g_addr->name : "UNKNOWN", exe, g_cfgChainDXVK, g_cfgBindCCD0, g_cfgHighPrio,
-        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgAStarOpt, g_cfgPfStrategyPoolOpt, g_cfgPathBackoff, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgTeamUafFix, g_cfgObjLookupNullFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
+        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgAStarOpt, g_cfgPfStrategyPoolOpt, g_cfgPfQueueExpand, g_cfgPfQueueQ2PerFrame, g_cfgGridScanOpt, g_cfgHeapSortOpt, g_cfgPathBackoff, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgAIGroupOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgTeamUafFix, g_cfgObjLookupNullFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
         g_cfgPerfLog, g_cfgLuaBench, g_cfgAptLog, g_cfgAptCli);
     return 0;
 }
@@ -8121,7 +11150,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         g_realCreate9Ex = (PFN_Direct3DCreate9Ex)GetProcAddress(g_realD3D9, "Direct3DCreate9Ex");
         if (!g_realCreate9) return FALSE;
 
-        Log("RA3Fix v4.4 loaded, backend=%s (%p)", loadedDxvk ? "DXVK" : "System32", g_realD3D9);
+        Log("RA3Fix v4.6 loaded, backend=%s (%p)", loadedDxvk ? "DXVK" : "System32", g_realD3D9);
 
         HANDLE th = CreateThread(NULL, 0, InstallerThread, NULL, 0, NULL);
         if (th) CloseHandle(th);
