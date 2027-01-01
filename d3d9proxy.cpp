@@ -101,6 +101,7 @@ static int g_cfgObjFilterOpt = 1;
 static int g_cfgAudioNullFix = 1;
 static int g_cfgTeamUafFix = 1;
 static int g_cfgObjLookupNullFix = 1;
+static int g_cfgDrawModNullFix = 1;
 static int g_cfgDesyncLog = 0;
 static int g_cfgCrashDiag = 1;
 static int g_cfgHangWatchdogSec = 0;
@@ -496,6 +497,7 @@ static void LoadConfig()
     g_cfgAudioNullFix       = GetPrivateProfileIntA("RA3Fix", "AudioNullFix", 1, ini);
     g_cfgTeamUafFix         = GetPrivateProfileIntA("RA3Fix", "TeamUafFix", 1, ini);
     g_cfgObjLookupNullFix   = GetPrivateProfileIntA("RA3Fix", "ObjLookupNullFix", 1, ini);
+    g_cfgDrawModNullFix     = GetPrivateProfileIntA("RA3Fix", "DrawModNullFix", 1, ini);
     g_cfgDesyncLog          = GetPrivateProfileIntA("RA3Fix", "DesyncLog", 0, ini);
     g_cfgCrashDiag          = GetPrivateProfileIntA("RA3Fix", "CrashDiag", 1, ini);
     g_cfgHangWatchdogSec    = GetPrivateProfileIntA("RA3Fix", "HangWatchdogSec", 0, ini);
@@ -11324,6 +11326,107 @@ static void InstallObjLookupNullFix(BYTE* exe)
     }
 }
 
+// ---------------------------------------------------------------------------
+// Feature 34: DrawModNullFix (AOB-scanned NULL guard @ 0x007BABED Steam)
+//   Fixes late-game 0xC0000005 reading [eax+0x04] (0x00000004) in the
+//   Drawable/DrawModule model-switch loop when the copied 20B DrawModule info
+//   vector ([esp+0x28]) is empty or allocation returned NULL.
+//   100% lockstep-safe: pure client-side Drawable rendering path; only triggers
+//   on NULL/invalid pointer that would otherwise immediately crash.
+// ---------------------------------------------------------------------------
+static DWORD g_drawModNullResumeAddr = 0;
+static DWORD g_drawModNullSkipAddr   = 0;
+static volatile LONG g_drawModNullPrevented = 0;
+
+static void __stdcall DrawModNullLog(DWORD badVecPtr, DWORD drawModPtr)
+{
+    LONG n = InterlockedIncrement(&g_drawModNullPrevented);
+    if (n <= 5 || (n % 100) == 0) {
+        Log("Feature34 DrawModNullFix: prevented NULL deref (vec=%p, drawMod=%p, #%ld)",
+            (void*)badVecPtr, (void*)drawModPtr, n);
+    }
+}
+
+static void __declspec(naked) DrawModNullDetour()
+{
+    __asm {
+        mov  eax, dword ptr [esp + 0x28]
+        cmp  eax, 0x10000
+        jb   short skip_drawmod_null
+        mov  ecx, dword ptr [esi]
+        cmp  ecx, 0x10000
+        jb   short skip_drawmod_null_ecx
+        jmp  dword ptr [g_drawModNullResumeAddr]
+    skip_drawmod_null:
+        pushad
+        pushfd
+        push dword ptr [esi]
+        push eax
+        call DrawModNullLog
+        popfd
+        popad
+        jmp  dword ptr [g_drawModNullSkipAddr]
+    skip_drawmod_null_ecx:
+        pushad
+        pushfd
+        push ecx
+        push eax
+        call DrawModNullLog
+        popfd
+        popad
+        jmp  dword ptr [g_drawModNullSkipAddr]
+    }
+}
+
+static void InstallDrawModNullFix(BYTE* exe)
+{
+    static const BYTE patDrawMod[23] = {
+        0x8B, 0x44, 0x24, 0x28, // mov eax, [esp+0x28]
+        0x8B, 0x0E,             // mov ecx, [esi]
+        0x8B, 0x40, 0x04,       // mov eax, [eax+0x04]  <-- crash site (0x007BABF3 Steam)
+        0x8B, 0x11,             // mov edx, [ecx]
+        0x8B, 0x52, 0x34,       // mov edx, [edx+0x34]
+        0x50,                   // push eax
+        0x57,                   // push edi
+        0xFF, 0xD2,             // call edx
+        0x6A, 0x01,             // push 1
+        0x8B, 0xCF,             // mov ecx, edi
+        0xE8                    // call ...
+    };
+    static const char mask23[] = "xxxxxxxxxxxxxxxxxxxxxxx";
+    int hits = 0;
+    BYTE* hit = AobScanTextUnique(exe, patDrawMod, mask23, &hits);
+    if (!hit) {
+        Log("Feature34 SKIP: DrawModNullFix AOB scan failed (hits=%d)", hits);
+        return;
+    }
+
+    // Verify clean stack-unwinding epilog at hit - 0x11:
+    //   8D 4C 24 14        lea ecx, [esp+0x14]
+    //   E8 ?? ?? ?? ??     call dtor
+    //   5F 5B 5E 5D        pop edi; pop ebx; pop esi; pop ebp
+    //   83 C4 28           add esp, 0x28
+    //   C3                 ret
+    BYTE* epilog = hit - 0x11;
+    static const BYTE expEpilogHead[5] = { 0x8D, 0x4C, 0x24, 0x14, 0xE8 };
+    static const BYTE expEpilogTail[8] = { 0x5F, 0x5B, 0x5E, 0x5D, 0x83, 0xC4, 0x28, 0xC3 };
+    if (!RangeReadable((DWORD)(uintptr_t)epilog, 17) ||
+        memcmp(epilog, expEpilogHead, sizeof(expEpilogHead)) != 0 ||
+        memcmp(epilog + 9, expEpilogTail, sizeof(expEpilogTail)) != 0) {
+        Log("Feature34 SKIP: DrawModNullFix epilog mismatch @ %p", epilog);
+        return;
+    }
+
+    g_drawModNullResumeAddr = (DWORD)(hit + 6);
+    g_drawModNullSkipAddr   = (DWORD)epilog;
+    if (InstallRawJmp(hit, (void*)&DrawModNullDetour, 6)) {
+        Log("Feature34 installed: DrawModNullFix (AOB) @ %p (resume=%p, skip=%p)",
+            hit, (void*)g_drawModNullResumeAddr, (void*)g_drawModNullSkipAddr);
+    } else {
+        Log("Feature34 install FAILED @ %p", hit);
+    }
+}
+
 static const GameBuildAddrs* SelectGameBuild(BYTE* exe, DWORD* stampOut)
 {
     DWORD stamp = 0;
@@ -11880,6 +11983,11 @@ static DWORD WINAPI InstallerThread(LPVOID)
         InstallObjLookupNullFix(exe);
     }
 
+    // Feature 34: DrawModNullFix (AOB-scanned DrawModule vector NULL guard; Retail + Steam universal)
+    if (g_cfgDrawModNullFix) {
+        InstallDrawModNullFix(exe);
+    }
+
     // Feature 10: CrashDiag + MiniDump + 32-bit VA watermark + HangWatchdog
     if (g_cfgCrashDiag) {
         PreloadDbgHelp();
@@ -11894,9 +12002,9 @@ static DWORD WINAPI InstallerThread(LPVOID)
         if (wd) CloseHandle(wd);
     }
 
-    Log("RA3Fix v4.6 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d astaropt=%d pfpool=%d pfqexp=%d(q2=%d) gscan=%d heapopt=%d pfbackoff=%d lanfix=%d lanext=%d actpair=%d aigrp=%d objflt=%d audiofix=%d teamfix=%d objnull=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
+    Log("RA3Fix v4.6 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d astaropt=%d pfpool=%d pfqexp=%d(q2=%d) gscan=%d heapopt=%d pfbackoff=%d lanfix=%d lanext=%d actpair=%d aigrp=%d objflt=%d audiofix=%d teamfix=%d objnull=%d drawnull=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
         g_addr ? g_addr->name : "UNKNOWN", exe, g_cfgChainDXVK, g_cfgBindCCD0, g_cfgHighPrio,
-        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgAStarOpt, g_cfgPfStrategyPoolOpt, g_cfgPfQueueExpand, g_cfgPfQueueQ2PerFrame, g_cfgGridScanOpt, g_cfgHeapSortOpt, g_cfgPathBackoff, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgAIGroupOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgTeamUafFix, g_cfgObjLookupNullFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
+        g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgAStarOpt, g_cfgPfStrategyPoolOpt, g_cfgPfQueueExpand, g_cfgPfQueueQ2PerFrame, g_cfgGridScanOpt, g_cfgHeapSortOpt, g_cfgPathBackoff, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgAIGroupOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgTeamUafFix, g_cfgObjLookupNullFix, g_cfgDrawModNullFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
         g_cfgPerfLog, g_cfgLuaBench, g_cfgAptLog, g_cfgAptCli);
     return 0;
 }

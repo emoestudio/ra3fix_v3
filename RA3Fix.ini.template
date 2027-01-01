@@ -94,3 +94,5 @@ AudioNullFix=1
 TeamUafFix=1
 ; 1 = ObjLookupNullFix (AOB-scanned NULL guard after findObjectByID @ 0x00883FEC; fixes 0x00000374 crash on destroyed ObjectIDs)
 ObjLookupNullFix=1
+; 1 = DrawModNullFix (AOB-scanned NULL guard in DrawModule model-switch loop @ 0x007BABED; fixes late-game 0x00000004 crash)
+DrawModNullFix=1
