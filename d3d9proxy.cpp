@@ -5612,12 +5612,14 @@ static void LogQuadtreeQueryOptStats()
     if (!g_cfgQuadtreeQueryOpt || !g_f30ShadowEnabled) return;
     unsigned __int64 sh = g_f30ShadowHits;
     unsigned __int64 sm = g_f30ShadowMisses;
-    if (sh + sm > 0) {
-        Log("QuadtreeQueryOpt: shadowHits=%llu shadowMisses=%llu genBreaks=%llu evicts=%llu flushes=%llu grows=%llu poolFull=%llu liveCells=%lu rearms=%lu dirty=%ld disabled=%ld nonOwner=%ld",
+    LONG no = g_f30NonOwnerCalls;
+    LONG ot = g_f30OwnerTid;
+    if (sh + sm > 0 || no > 0 || ot != 0) {
+        Log("QuadtreeQueryOpt: shadowHits=%llu shadowMisses=%llu genBreaks=%llu evicts=%llu flushes=%llu grows=%llu poolFull=%llu liveCells=%lu rearms=%lu dirty=%ld disabled=%ld nonOwner=%ld ownerTid=%ld mainTid=%lu",
             sh, sm, g_f30ShadowGenBreaks, g_f30ShadowEvicts, g_f30ShadowFlushes,
             g_f30ShadowGrows, g_f30ShadowPoolFull, (unsigned long)g_f30LiveCells,
             (unsigned long)g_f30RearmCount, (long)g_f30ShadowDirty,
-            (long)g_f30ShadowDisabled, (long)g_f30NonOwnerCalls);
+            (long)g_f30ShadowDisabled, (long)no, (long)ot, (unsigned long)g_mainThreadId);
     }
 }
 
@@ -5674,11 +5676,11 @@ static void QuadtreeQueryImpl(
         DWORD tid = __readfsdword(0x24);
         LONG owner = g_f30OwnerTid;
         if (owner == 0) {
-            DWORD mainTid = g_mainThreadId;
-            if (mainTid != 0 && tid == mainTid) {
-                LONG prev = InterlockedCompareExchange(&g_f30OwnerTid, (LONG)tid, 0);
-                owner = (prev == 0) ? (LONG)tid : prev;
-            }
+            // RA3 runs PresentWrap on the render thread (g_mainThreadId) and simulation/quadtree queries
+            // on the dedicated simulation thread (same thread that latches g_aiGrpOwnerTid).
+            // Latch owner on first QuadtreeQueryImpl call (matching Feature29 AIGroupOpt).
+            LONG prev = InterlockedCompareExchange(&g_f30OwnerTid, (LONG)tid, 0);
+            owner = (prev == 0) ? (LONG)tid : prev;
         }
         if (owner != 0 && owner == (LONG)tid) {
             if (g_f30ShadowDirty && g_f30QueryDepth == 0) {
