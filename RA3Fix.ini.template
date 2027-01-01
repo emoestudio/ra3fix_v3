@@ -55,7 +55,7 @@ CrashDiag=1
 ; Main-thread Present stall threshold in seconds for HangWatchdog (0 = disabled; code default 0; template uses 20)
 HangWatchdogSec=20
 ; 1 = hook engine PresentWrap (0x009C6480) and write 5s rolling stats to RA3Fix_perf.csv
-PerfLog=0
+PerfLog=1
 ; 1 = install Lua VM capture (0x0040ACA0) + logic-thread script runner (0x0040A3D0) [blocked in MP]
 LuaBench=0
 ; Polling interval (ms) for RA3Bench_cmd.lua / RA3Bench_loop.lua

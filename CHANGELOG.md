@@ -2,9 +2,14 @@
 
 Target: Command & Conquer: Red Alert 3 v1.12 (`RA3_1.12.game` — Retail/Origin & Steam dual-build auto-detection) + Corona Mod 3.259 (`EnhancerCorona.dll`).
 
-## v4.6.0 (2027-01-01) — Late-Game Deterministic Optimization Suite (F27–F33, F30 v3) + Retail/Steam Unified Port
+## v4.6.1 (2027-01-02) — DrawModNullFix Hotfix & PerfLog Default On
 - **Feature 34 (`DrawModNullFix=1`, pure `.text` AOB scan, Retail + Steam, 100% Lockstep-Safe)**:
-  - Guards the late-game `0xC0000005` NULL-pointer dereference reading `[eax+0x04]` (`0x00000004`, Steam `0x007BABF3`) in the `Drawable::DrawModule` model-switch loop when the copied 20B draw-module info vector is empty or allocation returns `NULL`, safely unwinding to the validated stack-cleanup epilog (`hit - 0x11`).
+  - Integrates `61cc06e` guarding the late-game `0xC0000005` NULL-pointer dereference reading `[eax+0x04]` (`0x00000004`, Retail `0x0077C853` / Steam `0x007BABF3`) in the `Drawable::DrawModule` model-switch loop, unwinding cleanly to the dual-verified stack-cleanup epilog (`hit - 0x11`).
+  - Adds empty-vector guard (`eax == [esp+0x2C]`) and `E8` destructor target code-section validation before patching.
+- **Default Telemetry (`PerfLog=1`)**:
+  - Enabled `PerfLog=1` by default in `d3d9proxy.cpp` and `RA3Fix.ini.template` so real matches always record `RA3Fix_perf.csv` unless explicitly disabled.
+
+## v4.6.0 (2027-01-01) — Late-Game Deterministic Optimization Suite (F27–F33, F30 v3) + Retail/Steam Unified Port
 - **Feature 30 (`QuadtreeQueryOpt=1`, Step 2J v3 on Retail / v2 on Steam, 100% Bit-Exact)**:
   - Retail-1.12 upgrades `QuadtreeQueryImpl` (`0x00996AD0`) to an order-preserving flat cell shadow array (`InsertIntoQuadtree` `0x00994BB0`, `RemoveFromQuadtree` `0x00994C70`, `ClearQuadtree` `0x00994CF0`) with silent map-transition re-arm, Render!=Sim simulation-thread owner latch, and exact x87 80-bit `Dist2DSq` (`0x00994690`).
   - Steam-1.12 runs `QuadtreeQueryOpt v2` (`0x00B27D60` batched live-link traversal; Steam F30 v3 deferred to `v4.6.1`).

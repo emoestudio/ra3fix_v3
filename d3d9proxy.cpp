@@ -54,7 +54,7 @@ static char g_cfgAffinityMaskStr[64] = "0";
 static bool g_cfgAffinityMaskTruncated = false;
 static int g_cfgHighPrio = 1;
 static int g_cfgEnableSMFix = 1;
-static int g_cfgPerfLog = 0;
+static int g_cfgPerfLog = 1;
 static int g_cfgLuaBench = 0;
 static int g_cfgLuaBenchIntervalMs = 1000;
 static int g_cfgLuaBenchLoop = 0;
@@ -456,7 +456,7 @@ static void LoadConfig()
     }
     g_cfgHighPrio           = GetPrivateProfileIntA("RA3Fix", "HighPriority", 1, ini);
     g_cfgEnableSMFix        = GetPrivateProfileIntA("RA3Fix", "EnableSMFix", 1, ini);
-    g_cfgPerfLog            = GetPrivateProfileIntA("RA3Fix", "PerfLog", 0, ini);
+    g_cfgPerfLog            = GetPrivateProfileIntA("RA3Fix", "PerfLog", 1, ini);
     g_cfgLuaBench           = GetPrivateProfileIntA("RA3Fix", "LuaBench", 0, ini);
     g_cfgLuaBenchIntervalMs = GetPrivateProfileIntA("RA3Fix", "LuaBenchIntervalMs", 1000, ini);
     g_cfgLuaBenchLoop       = GetPrivateProfileIntA("RA3Fix", "LuaBenchLoop", 0, ini);
@@ -11353,6 +11353,8 @@ static void __declspec(naked) DrawModNullDetour()
         mov  eax, dword ptr [esp + 0x28]
         cmp  eax, 0x10000
         jb   short skip_drawmod_null
+        cmp  eax, dword ptr [esp + 0x2C]
+        je   short skip_drawmod_null
         mov  ecx, dword ptr [esi]
         cmp  ecx, 0x10000
         jb   short skip_drawmod_null_ecx
@@ -11414,6 +11416,12 @@ static void InstallDrawModNullFix(BYTE* exe)
         memcmp(epilog, expEpilogHead, sizeof(expEpilogHead)) != 0 ||
         memcmp(epilog + 9, expEpilogTail, sizeof(expEpilogTail)) != 0) {
         Log("Feature34 SKIP: DrawModNullFix epilog mismatch @ %p", epilog);
+        return;
+    }
+    INT32 dtorRel = *(const INT32*)(epilog + 5);
+    DWORD dtorAddr = (DWORD)(uintptr_t)(epilog + 9 + dtorRel);
+    if (!IsAddrInExeCode(exe, dtorAddr) || !RangeReadable(dtorAddr, 8)) {
+        Log("Feature34 SKIP: DrawModNullFix dtor=%p outside executable code", (void*)dtorAddr);
         return;
     }
 
@@ -12002,7 +12010,7 @@ static DWORD WINAPI InstallerThread(LPVOID)
         if (wd) CloseHandle(wd);
     }
 
-    Log("RA3Fix v4.6 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d astaropt=%d pfpool=%d pfqexp=%d(q2=%d) gscan=%d heapopt=%d pfbackoff=%d lanfix=%d lanext=%d actpair=%d aigrp=%d objflt=%d audiofix=%d teamfix=%d objnull=%d drawnull=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
+    Log("RA3Fix v4.6.1 ready. build=%s exe=%p dxvk=%d ccd0=%d prio=%d smfix=%d pfopt=%d hashopt=%d sapopt=%d allocopt=%d pfovl=%d astaropt=%d pfpool=%d pfqexp=%d(q2=%d) gscan=%d heapopt=%d pfbackoff=%d lanfix=%d lanext=%d actpair=%d aigrp=%d objflt=%d audiofix=%d teamfix=%d objnull=%d drawnull=%d desync=%d crash=%d wd=%ds perf=%d luabench=%d aptlog=%d aptcli=%d",
         g_addr ? g_addr->name : "UNKNOWN", exe, g_cfgChainDXVK, g_cfgBindCCD0, g_cfgHighPrio,
         g_cfgEnableSMFix, g_cfgPathfindOpt, g_cfgHashOpt, g_cfgSapPairOpt, g_cfgAllocBinOpt, g_cfgPfOverlapOpt, g_cfgAStarOpt, g_cfgPfStrategyPoolOpt, g_cfgPfQueueExpand, g_cfgPfQueueQ2PerFrame, g_cfgGridScanOpt, g_cfgHeapSortOpt, g_cfgPathBackoff, g_cfgLanNicFix, g_cfgLanExtRule, g_cfgActivePairOpt, g_cfgAIGroupOpt, g_cfgObjFilterOpt, g_cfgAudioNullFix, g_cfgTeamUafFix, g_cfgObjLookupNullFix, g_cfgDrawModNullFix, g_cfgDesyncLog, g_cfgCrashDiag, g_cfgHangWatchdogSec,
         g_cfgPerfLog, g_cfgLuaBench, g_cfgAptLog, g_cfgAptCli);
@@ -12053,7 +12061,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         g_realCreate9Ex = (PFN_Direct3DCreate9Ex)GetProcAddress(g_realD3D9, "Direct3DCreate9Ex");
         if (!g_realCreate9) return FALSE;
 
-        Log("RA3Fix v4.6 loaded, backend=%s (%p)", loadedDxvk ? "DXVK" : "System32", g_realD3D9);
+        Log("RA3Fix v4.6.1 loaded, backend=%s (%p)", loadedDxvk ? "DXVK" : "System32", g_realD3D9);
 
         HANDLE th = CreateThread(NULL, 0, InstallerThread, NULL, 0, NULL);
         if (th) CloseHandle(th);
