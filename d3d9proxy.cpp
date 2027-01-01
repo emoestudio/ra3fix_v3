@@ -1846,8 +1846,8 @@ static void ReadEnhancerExtRuleSnapshot(EnhancerExtRuleSnapshot* out, DWORD fram
 
 static BYTE __fastcall HookedPresentWrap(void* self, void* /*edx*/, int arg)
 {
+    g_mainThreadId = GetCurrentThreadId();
     if (g_cfgHangWatchdogSec > 0) {
-        g_mainThreadId = GetCurrentThreadId();
         g_lastPresentTick = GetTickCount();
         InterlockedIncrement(&g_presentSeq);
     }
@@ -11741,9 +11741,9 @@ static DWORD WINAPI InstallerThread(LPVOID)
             InstallStateMachineFix(exe);
         }
 
-        // Feature 5: PresentWrap frame-time telemetry (also hosts LuaBench, AptCli, LanExtRule, Steam PfOverlapOpt frame bump, CrashDiag stack guarantee & HangWatchdog heartbeat)
+        // Feature 5: PresentWrap frame-time telemetry (also hosts LuaBench, AptCli, LanExtRule, Steam PfOverlapOpt frame bump, CrashDiag stack guarantee, HangWatchdog heartbeat & F30 mainTid latch)
         bool needSteamPfBump = g_cfgPfOverlapOpt && (!g_addr || g_addr->isSteam);
-        if (g_cfgPerfLog || g_cfgLuaBench || g_cfgAptCli || g_cfgLanExtRule || needSteamPfBump || g_cfgCrashDiag || g_cfgHangWatchdogSec > 0) {
+        if (g_cfgPerfLog || g_cfgLuaBench || g_cfgAptCli || g_cfgLanExtRule || needSteamPfBump || g_cfgCrashDiag || g_cfgHangWatchdogSec > 0 || g_cfgQuadtreeQueryOpt) {
             InstallPresentTelemetry(exe);
         }
 
