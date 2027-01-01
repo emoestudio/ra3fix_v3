@@ -2,6 +2,36 @@
 
 Target: Command & Conquer: Red Alert 3 v1.12 (`RA3_1.12.game` — Retail/Origin & Steam dual-build auto-detection) + Corona Mod 3.259 (`EnhancerCorona.dll`).
 
+## v4.6.0 (2027-01-01) — Late-Game Deterministic Optimization Suite (F27–F33, F30 v3) + Retail/Steam Unified Port
+- **Feature 30 (`QuadtreeQueryOpt=1`, Step 2J v3 on Retail / v2 on Steam, 100% Bit-Exact)**:
+  - Retail-1.12 upgrades `QuadtreeQueryImpl` (`0x00996AD0`) to an order-preserving flat cell shadow array (`InsertIntoQuadtree` `0x00994BB0`, `RemoveFromQuadtree` `0x00994C70`, `ClearQuadtree` `0x00994CF0`) with silent map-transition re-arm, Render!=Sim simulation-thread owner latch, and exact x87 80-bit `Dist2DSq` (`0x00994690`).
+  - Steam-1.12 runs `QuadtreeQueryOpt v2` (`0x00B27D60` batched live-link traversal; Steam F30 v3 deferred to `v4.6.1`).
+- **Steps 2A–2I Deterministic Late-Game Optimizations (100% Bit-Exact, Retail + Steam Unified)**:
+  - **Feature 27 (`GridScanOpt=1`)**: Circle-grid broadphase scanline linker optimization.
+  - **Feature 28 (`HeapSortOpt=0`)**: Optional inlined `_Push_heap` + 64-bit pair copy (disabled by default).
+  - **Feature 29 (`AIGroupOpt=1`, v3)**: O(1) `AIGroup::remove` shadow map + O(1) `size==1` check.
+  - **Feature 31 (`WeaponTargetScanOpt=1`, v2)**: Devirtualized target scan + prefetch + all-zero early-out.
+  - **Feature 32 (`AllyAssistTargetOpt=1`, v3)**: `Object::getCurrentVictim` fast path + hoisted ally target loop.
+  - **Feature 33 (`TeamIdleGroupOpt=1`)**: O(1) `AIGroup` reuse in `TeamIdleCheck`.
+- **Steam-1.12 Full Port & E8 CALL Signature Tightening (`d37809e`, `48d52ad`, `c9fdbea`)**:
+  - Ported `F11B`, `F14A` (64×64 chunked + dirty-skip), `F20 AStarOpt`, `F21 PfStrategyPoolOpt`, `F22 PathBackoff`, `F25 PfQueueExpand`, and `F27–F33` to Steam-1.12 (`0x50185C01`).
+  - Restricted `CheckRel32Target` to `0xE8` CALL only and added `CheckRel32TargetOrExec` (exact VA on Retail, committed executable page on Steam) across F22/F29/F30/F33.
+- **Configuration & Documentation Alignment**:
+  - Aligned `RA3Fix.ini.template` 1:1 with `d3d9proxy.cpp` code defaults (`AllocBinOpt=0`, `PfQueueExpand=0`, `PfQueueQ2PerFrame=2`, `HeapSortOpt=0`, `PathBackoff=0`, `LanExtRule=0`), added F25–F33 keys, and removed the obsolete `0x00CE2F5A` `-verifyClientCRC` claim (which crashes Corona frame 0 at `0x0098FAB4`).
+- **Verification & Release Status**:
+  - Dual-audited by **Kimi K3.2 Flash high** + **DeepSeek V4.1 Flash high** (**0 P0 / 0 P1**); VS x86 build **0 error / 0 warning**.
+  - **TS-ASTATION 20-minute 6P Skirmish (`elapsed_s >= 60.0`, Retail-1.12, `PfQueueExpand=0, q2=2`)**:
+    - `v46_clean_base_20m`: `all=20.34`, `l5=10.02`, `e1=7.85`, `l5_p99=135.13 ms`, `e1_p99max=160.30 ms`
+    - `v46_steam_merge_20m` (F30 v2): `all=21.15`, `l5=11.38`, `e1=8.67`, `l5_p99=126.53 ms`, `e1_p99max=179.95 ms`
+    - `v46_step2j_r3_20m` (**v4.6.0**, F30 v3): **`all=21.43`**, **`l5=14.56`**, **`e1=9.50`**, **`l5_p99=107.26 ms`**, **`e1_p99max=151.41 ms`** (`shadowHits=127,140,144`, hit rate `99.99875%`, `genBreaks=0`, `disabled=0`, 0 SKIP / 0 WARN / 0 ERROR).
+  - **Artifact**: `d3d9.dll` (`246,272` bytes, SHA-256 `2F45D1D1AF287BFD602E28CD41F1547EE188AF59C5B726D8F7BED30E290FC909`).
+  - **Known Verification Caveats**: (1) Steam-1.12 runtime hooks are ported and signature-hardened but have not yet been smoke-tested on a live Steam `RA3_1.12.game` client (treat Steam runtime as beta until verified); (2) full dual-machine LAN regression with `DesyncLog=1` (`Feature9 installed`) is recommended before extended competitive LAN play.
+
+## v4.5 (2026-12-29) — Plan A (`F11B` + `F14A` Dirty-Skip) & Plan B (`F25 PfQueueExpand`)
+- **Feature 11B (`HashOpt=1`, 100% Bit-Exact)**: Fastmod optimization for `eastl::hash_map::find` (`next @ +0x24`, Retail `0x00869D00` / Steam `0x008A78F0`).
+- **Feature 14A Dirty-Skip (`PfOverlapOpt=1`, 100% Bit-Exact)**: Skips redundant chunk generation bumps when cell occupancy is unchanged.
+- **Feature 25 (`PfQueueExpand=0`, `PfQueueQ2PerFrame=2`, INI-gated Behavior-Changing)**: Optional 512 -> 4096 `Path_Manager` q1/q2 ring expansion with O(1) dedup and configurable Q2 per-frame budget (off by default for vanilla MP lockstep compatibility).
+
 ## v4.4 (2026-12-27 / 2026-12-28) — Phase 4C Tier 1 & Tier 2 Pathfind Opts + `TeamUafFix` & `ObjLookupNullFix` + Startup Deadlock Fix
 - **Startup Deadlock Fix (`SuspendOtherThreadsAndPatch`)**:
   - Replaced `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)` (whose second convergence snapshot ran while all other threads were suspended, deadlocking on `ProcessHeap`/`LdrpLoaderLock` when cold-boot NVIDIA Vulkan/DXVK init threads held user-mode locks) with direct `ntdll!NtQuerySystemInformation(SystemProcessInformation)` into a pre-allocated `VirtualAlloc` buffer (`QueryProcessThreadIdsNoAlloc`), touching zero user-mode locks or allocations while threads are suspended.

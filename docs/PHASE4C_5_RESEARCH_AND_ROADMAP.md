@@ -10,9 +10,9 @@
 | 阶段 | 定位 | 联机属性 | 核心目标 | 当前状态 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Phase 4B** | 已交付基线 (`v4.3`, `d47709a`) | Bit-Exact | 19 项稳定性与微架构优化（`PfOverlapOpt`, `HashOpt`, `ActivePairOpt`, `AllocOpt` 等） | 已通过双审与双机 LAN 0 desync，珍珠港实战验证通过 |
-| **Phase 4C** | 寻路深度与拥挤优化 | Tier 1 Bit-Exact；Tier 2/3 部分 INI 门控 | 消除 A* Open Clear $O(K\log K)$、改进 `PfOverlapOpt` 脏标记粒度、队列去重 $O(Q)\to O(1)$、两阶段 A* 复用与拥挤重算降频 | **Phase 4C-0 二进制实证已完成**，待排期实现 |
-| **Phase 4D [备选]** | 纯客户端 4K 渲染减负与视锥/迷雾裁剪 | **Pure-Client（不改仿真，单端可开）** | 4K 全高大兵团场景下降低 DrawCall/阴影/反射/粒子开销，同时杜绝视口回切“热加载卡顿” | 已纳入备选路线，设计方案见第 3 节 |
-| **Phase 5（方向 E）** | 通用 SAGE AI 性能 + 日冕 AI 专项 + 索敌/炮台聚焦 | 性能优化尽量 Bit-Exact；策略/索敌改动须 INI 门控 | SkirmishAI 评估节流、日冕特殊单位/技能 AI 降耗、**全单位/慢炮塔索敌迟滞与手动目标优先级修复** | 调研与根因分析已完成，待排期二进制定点验证 |
+| **Phase 4C** | 寻路深度与后期确定性优化 (`v4.4–v4.6.0`) | Tier 1 Bit-Exact；Tier 2/3 部分 INI 门控 | F14A 64×64 分块+脏跳过、F20 `AStarOpt`、F21 `PfStrategyPoolOpt`、F22 `PathBackoff`、F25 `PfQueueExpand`、F27–F33（含 F30 v3 四叉树扁平阴影数组） | **已完成并发布 `v4.6.0`**（Retail 20m 压测通过，Steam F30 v3 延后至 `v4.6.1`） |
+| **Phase 4D [备选]** | 纯客户端 4K 渲染减负与视锥/迷雾裁剪 | **Pure-Client（不改仿真，单端可开）** | 4K 全高大兵团场景下降低 DrawCall/阴影/反射/粒子开销，同时杜绝视口回切“热加载卡顿” | 备选路线（启用前先补采渲染线程 `TID=49344` 与 `present_ms`） |
+| **Phase 5（方向 E）** | 通用 SAGE AI 性能 + 日冕 AI 专项 + 索敌/炮台聚焦 | 性能优化尽量 Bit-Exact；策略/索敌改动须 INI 门控 | SkirmishAI 评估节流、日冕特殊单位/技能 AI 降耗、**`TurretFocusOpt` 扫描前确定性早退（跳过 `AllyAssist` ~11.3%）、Bit-Exact `PartitionManager` 邻域查询+排序缓存（覆盖 `0x996AD0`/`0x996D30`）、`AIGroup` 跨组搬家风暴治理** | **下一阶段主力方向**（注：`0x880500` 为栈残留伪影，需精确返回地址重采） |
 
 ## 2. Phase 4C-0：寻路引擎双审二进制实证记录
 

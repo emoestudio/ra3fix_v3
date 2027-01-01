@@ -2,7 +2,7 @@
 
 ## 1. Background & Profile Motivation
 In `tools/bench_results/v46_step2i_20m/profile.txt`, the #1 remaining hotspot is `QuadtreeQueryImpl` (~14.3% active CPU), of which **11.8% active** is Stage 1 serial pointer-chasing of scattered 48B `entry` linked-list nodes (`*(BYTE**)(cur + 0x14)`).
-In `d3d9proxy.cpp`, `Feature30` (`QuadtreeQueryOpt v2`) hooks `0x00996AD0` (Retail `0x4A53BB67` only; Steam `0x50185C01` falls back to stock `0x00996AD0`) and uses a batched-16 prefetch + live-link traversal. Second read-only query `0x00996D30` remains unhooked and unaffected.
+In `d3d9proxy.cpp`, `Feature30` (`QuadtreeQueryOpt`) uses v3 flat cell shadow array on Retail (`0x4A53BB67`, hooking `0x00996AD0` + `Insert/Remove/Clear`) and falls back to `QuadtreeQueryOpt v2` (batched-16 prefetch + live-link traversal at `0x00B27D60`) on Steam (`0x50185C01`). Second read-only query `0x00996D30` remains unhooked and unaffected.
 
 ## 2. Verified Target Functions in `D:\Games\Red Alert 3\Data\ra3_1.12.game`
 - **`InsertIntoQuadtree`** (`0x00994BB0..0x00994C67`, 184B, `__thiscall`, `ret 4`, 4 callers). Always head-inserts `entry` into `*(BYTE**)(curNode + 4)` and sets `*(BYTE**)(entry + 0x10) = curNode + 4` (`linkSlot`) and `*(BYTE**)(entry + 0x14) = oldHead`. Stolen prologue: **8 bytes** (`53 55 56 57 8B 7C 24 14`, zero relative branches).

@@ -1,8 +1,8 @@
-RA3Fix v4.4 4K 性能优化、局域网修复与防崩补丁包 — 安装与使用说明
+RA3Fix v4.6.0 4K 性能优化、局域网修复与防崩补丁包 — 安装与使用说明
 ====================================================================
 适用版本：Red Alert 3 v1.12（自动识别零售/Origin 版与 Steam 版）+ 日冕 Mod (Corona 3.259)
-文件校验：d3d9.dll (206,848 字节)
-SHA-256：3487C20432304656DF719A922989A78B7AF59DD96A1CF92FAF42F97B8E3671E8
+文件校验：d3d9.dll (246,272 字节)
+SHA-256：2F45D1D1AF287BFD602E28CD41F1547EE188AF59C5B726D8F7BED30E290FC909
 
 一、安装步骤
 1. 打开你的红警 3 游戏目录中的 Data 文件夹（里面能看到 RA3_1.12.game）。
@@ -28,12 +28,13 @@ SHA-256：3487C20432304656DF719A922989A78B7AF59DD96A1CF92FAF42F97B8E3671E8
 
 三、验证安装是否生效
 正常启动一次游戏（到主菜单即可退出），打开 Data 文件夹下的 RA3Fix.log，看到末尾出现：
-  RA3Fix v4.4 ready. build=Retail-1.12（或 Steam-1.12）
-  且看到 Auto BindCCD0（多 CCD/大小核显示绑核结果，单 L3 显示跳过提示）以及 SapPairOpt、ActivePairOpt、ObjFilterOpt、AudioNullFix、TeamUafFix、ObjLookupNullFix、LanNicFix、LanExtRule（Retail 版还含 AStarOpt、PfStrategyPoolOpt）均已就绪，即表示生效。
+  RA3Fix v4.6 ready. build=Retail-1.12（或 Steam-1.12）
+  且看到 Auto BindCCD0（多 CCD/大小核显示绑核结果，单 L3 显示跳过提示）以及 SapPairOpt、ActivePairOpt、ObjFilterOpt、AStarOpt、PfStrategyPoolOpt、GridScanOpt、AIGroupOpt、QuadtreeQueryOpt（Retail 端为 v3 阴影数组，Steam 端为 v2）、WeaponTargetScanOpt、AllyAssistTargetOpt、TeamIdleGroupOpt、AudioNullFix、TeamUafFix、ObjLookupNullFix、LanNicFix 均已就绪（0 SKIP），即表示生效。
+  注：Steam-1.12 移植已完成签名校验收紧，但尚未在 Steam 客户端完成实机冒烟，首次在 Steam 端运行后请核对 RA3Fix.log 无意外 SKIP。
 
 四、联机注意事项（重要）
-1. 联机双方（或全部玩家）请使用完全相同版本的 d3d9.dll（零售版与 Steam 版可直接使用同一份 DLL 互联），并保持优化与锁步相关开关为默认一致。
-2. 请不要修改默认的调试项（PerfLog=0、LuaBench=0、AptLog=0、AptCli=0）；其中 LuaBench 在联机会话中会自动硬拦截，AptCli 在对局开始后（frame > 0）会自动拦截（仅保留只读 STATUS 查询），PerfLog 与 AptLog 仅为只读日志、默认关闭。
+1. 联机双方（或全部玩家）请使用完全相同版本的 d3d9.dll（零售版与 Steam 版可直接使用同一份 DLL 互联），并保持全部优化与锁步相关开关一致（尤其 PfQueueExpand=0、PfQueueQ2PerFrame=2、LanExtRule=0、EnableSMFix=1、PathfindOpt=1）。
+2. 请不要修改默认的调试项（PerfLog=0、LuaBench=0、AptLog=0、AptCli=0）；其中 LuaBench、PathBackoff 在联机会话中会自动硬拦截，AptCli 在对局开始后（frame > 0）会自动拦截（仅保留只读 STATUS 查询），DesyncLog=1 仅启用安全的逐帧 CRC 环形缓冲与不同步转储（不触发 0x00CE2F5A 崩溃）。
 
 五、如果联机遇到不同步（Desync）、闪退或卡死，请把这些文件发回来
 都在 Red Alert 3\Data\ 目录下：

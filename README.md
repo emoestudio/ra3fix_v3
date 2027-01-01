@@ -1,54 +1,76 @@
-# RA3Fix v4.3 — Red Alert 3 (1.12 零售/Steam 双版) + Corona Mod 4K 性能优化、局域网修复与扩展规则同步
+# RA3Fix v4.6.0 — Red Alert 3 (1.12 零售/Steam 双版) + Corona Mod 4K 性能优化、局域网修复与防崩补丁
 
-本工作区（`D:\MyProjects\AI\0_Workbench\ra3fix_v3\`）面向 **Red Alert 3 v1.12（自动识别 Retail/Origin `0x4A53BB67` 与 Steam `0x50185C01` 双版本）+ 日冕 Mod (Corona 3.259)**，通过 `d3d9.dll` 代理层实现 4K 超高画质大兵团性能优化、双防崩保护、拓扑自适应 CPU 绑核、DXVK 链式加载、局域网多网卡修复、局域网日冕扩展模式规则同步、零点击 CLI 联机与 Lua 压测，并经 **Kimi k3.2 flash high + GPT low 双重独立审计** 签收通过（**0 P0 / 0 P1**）。
+本工作区（`D:\MyProjects\AI\0_Workbench\ra3fix_v3\`）面向 **Red Alert 3 v1.12（自动识别 Retail/Origin `0x4A53BB67` 与 Steam `0x50185C01` 双版本）+ 日冕 Mod (Corona 3.259)**，通过 `d3d9.dll` 代理层实现 4K 超高画质大兵团全链路性能优化（F1–F33）、防崩保护（音频空指针 / `Team` UAF / 空对象指针）、无死锁线程挂起热补丁、拓扑自适应 CPU 绑核、DXVK 链式加载、局域网多网卡修复与扩展规则同步，经 **Kimi K3.2 Flash high + DeepSeek V4.1 Flash high 双重独立审计** 签收通过（**0 P0 / 0 P1**）。
 
-## 1. 核心特性总览（v4.3）
+## 1. 核心特性总览（v4.6.0）
 
-- **双版本自动识别 + 音频空指针防崩 (`AudioNullFix=1`)**：自动匹配 Retail/Origin 与 Steam 版 `RA3_1.12.game` 地址表（同一份 `d3d9.dll` 跨平台联机锁步一致）；新增纯 `.text` AOB 特征定位的 `rw::audio` 异步流空指针防崩（Feature 19）。
-- **通用拓扑自适应 CPU 绑核 (`BindCCD0=1` + `AffinityMask=0`)**：使用 `GetLogicalProcessorInformationEx` + `GetProcessGroupAffinity` 动态识别拓扑（单组 ≤32 逻辑核下生效，>32 线程或多组自动交还 OS 调度）：Intel 大小核自动绑 P-Core；AMD 多 CCD / 3D V-Cache 优先绑最大 L3 域（如 7950X3D/9950X3D 的 96 MiB 3D V-Cache CCD），同容量确定性选 CCD0；单 L3 CPU（如 5600/7800X3D/9800X3D）自动跳过；支持 `AffinityMask` 手动十六进制/十进制覆盖。
-- **Phase 1 — 寻路、碰撞表 #1 与内存分配器优化**：`SapPairOpt`（262,144 桶 Hash 替代 `0x00997C40` 84% CPU 瓶颈）、`AllocBinOpt`（O(1) 大块分配）、`PathfindOpt` + `PfOverlapOpt`（`CheckGoalOverlap` 12 处写入口代际缓存，564 单位命中率 99.2%）。
-- **Phase 2 — BroadPhase 碰撞表 #2 优化 (`ActivePairOpt=1`)**：65,536 桶雪崩哈希 + 64B 缓存行致密数组 + L1 并行 `states[]` 4 宽快跳（Phase 4B 已升级为 16 宽 SSE2），彻底消除 22%–25% CPU 热点，4K UltraHigh 实测帧率 **+45%～+51%**，1% Low **+65%～+220%**。
-- **Phase 3A — 局域网多网卡发现修复 (`LanNicFix=1`)**：Hook `ws2_32!gethostbyname` / `sendto` / `bind`，自动屏蔽虚拟网卡（Tailscale/WSL/Hyper-V/VMware/VPN 等）、优先物理局域网网卡并将 `255.255.255.255` 广播定向到目标子网；配套 `tools/ra3_lan_cli.py` 与 `tools/run_lan_closedloop.ps1` 实现零点击双机联机闭环（实测 6h46m / 368,000+ 帧 `desync = 0`）。
-- **Phase 3B — 局域网日冕扩展模式同步 (`LanExtRule=1`)**：将日冕战网扩展规则（`DisableSuperWeapon` / `CoronaPVE` / `ScatterOre` / `CheatMultiplier` / `AICheatMultiplier`）引入局域网大厅，通过 48 字节 `RA3EXTR1` UDP 边带协议在 8086–8093 广播中自动同步，严格加锁 `EnhancerCorona.dll` 内部 `std::mutex (0x47345C)` 并在解锁后刷新缓存全局量（`0x47A71C`/`0x47A7A4`），`frame > 0` 硬冻结保证联机锁步安全。
-- **Phase 4 / 4B — SSE2 对象过滤器加速 (`ObjFilterOpt=1`) + 热路径微优化**：对 `ObjectFilter` 热路径（`0x004DC740` / `0x004D9280` / `0x004E39C0`：`KindOf`/`Status`/`TestObject`）实施锁步等价 SSE2 向量化，并在 Phase 4B 为 `ActivePairOpt`（16 宽 SSE2 `states[]` 快跳 + `_mm_prefetch`）、`PfOverlapOpt`（64B 缓存行对齐 + SSE2 8-DWORD 键比对，960 单位实测 99.4%–99.5% 命中率）与 `HashOpt`（非 2 次幂除数缓存 + `bucketCount==0` 保护）完成零锁步风险微调；4K 380 单位混战稳锁 **30.19–30.30 FPS**，660 单位超重压场景提升至 **18.04–18.69 FPS**（p50 `65.95–67.34 ms`，p99 `74.70–88.26 ms`）。
+- **双版本自动识别 + 三重防崩 + 启动无死锁**：自动匹配 Retail/Origin 与 Steam 版 `RA3_1.12.game` 地址表，并对 `E8` CALL 目标实施严格签名校验；集成 `AudioNullFix`（F19）、`TeamUafFix`（F23，根治 `Team::~Team()` `0xDDDDDDDD` UAF）、`ObjLookupNullFix`（F24）以及基于 `NtQuerySystemInformation` 的无死锁热补丁挂起。
+- **Phase 4C + v4.6 后期大兵团确定性优化套组（100% Bit-Exact）**：
+  - `PfOverlapOpt`（F14A/B，64×64 分块版本 + 脏跳过，Retail/Steam 双端）、`AStarOpt`（F20）、`PfStrategyPoolOpt`（F21）、`HashOpt`（F11 + F11B `eastl::hash_map::find`）；
+  - `GridScanOpt`（F27）、`AIGroupOpt v3`（F29）、`QuadtreeQueryOpt`（F30：Retail 端为保序扁平阴影数组 v3 + 切图静默重武装 + 仿真线程属主锁存，Steam 端为 v2 批预取链表）、`WeaponTargetScanOpt v2`（F31）、`AllyAssistTargetOpt v3`（F32）、`TeamIdleGroupOpt`（F33）；
+  - INI 门控行为变更项默认关闭以保障纯原版联机锁步一致：`PfQueueExpand=0`（F25，`PfQueueQ2PerFrame=2`）、`PathBackoff=0`（F22，联机自动旁路）、`LanExtRule=0`（F17）。
+- **通用拓扑自适应 CPU 绑核 (`BindCCD0=1` + `AffinityMask=0`)**：使用 `GetLogicalProcessorInformationEx` + `GetProcessGroupAffinity` 动态识别拓扑（单组 ≤32 逻辑核下生效，>32 线程或多组自动交还 OS 调度）：Intel 大小核自动绑 P-Core；AMD 多 CCD / 3D V-Cache 优先绑最大 L3 域（同容量选 CCD0）；单 L3 CPU 自动跳过；支持 `AffinityMask` 手动覆盖。
+- **Phase 1–4B 基础优化与局域网修复**：`SapPairOpt`（F12）、`ActivePairOpt`（F16，524,288 节点 + 16 宽 SSE2）、`ObjFilterOpt`（F18，SSE2 对象过滤器）、`LanNicFix`（F15，多网卡物理优先与定向广播）。
 
 ## 2. 目录结构与核心文件
 
 | 文件 | 用途 |
 | :--- | :--- |
-| `d3d9proxy.cpp` | 核心代理 DLL 源码（x86, MSVC `/O2 /MT /LD`，v4.3），输出 `d3d9.dll`（195,072 字节） |
+| `d3d9proxy.cpp` | 核心代理 DLL 源码（x86, MSVC `/O2 /MT /LD`，v4.6.0），输出 `d3d9.dll`（246,272 字节） |
 | `d3d9.def` | 导出表（`Direct3DCreate9`, `Direct3DCreate9Ex`） |
 | `build.ps1` | PowerShell 编译脚本（VS2022 Community MSVC 14.44 x86 + WinSDK 10.0.26100.0） |
 | `build_vs.bat` | 批处理编译脚本（自动探测 VS2022 Community / VS2019 BuildTools x86） |
 | `tools/ra3_lan_cli.py` | 局域网双机监听、伪 Peer 广播与 `RA3EXTR1` 扩展规则发包/校验 CLI |
-| `RA3Fix.ini.template` | 配置文件模板（部署至 `<RA3>\Data\RA3Fix.ini`） |
-| `RA3Fix_v4.3_MP_Patch.zip` | 面向联机好友分发的干净补丁包（`d3d9.dll` + `RA3Fix.ini` + `安装说明.txt` + `README.md` + `CHANGELOG.md`） |
-| `CHANGELOG.md` / `docs/ARCHITECTURE.md` | 完整版本变更记录、Hook 地址表、4K A/B 数据与审计签收记录 |
-| `REVERSE_ENGINEERING.md` | 逆向地址表、汇编证据、`AptCli` 协议与联机锁步审计 |
+| `RA3Fix.ini.template` | 配置文件模板（部署至 `<RA3>\Data\RA3Fix.ini`，与代码默认值逐项对齐） |
+| `安装说明.txt` | 面向联机好友的 v4.6.0 安装、校验与日志反馈说明 |
+| `CHANGELOG.md` / `docs/ARCHITECTURE.md` | 完整版本变更记录、F1–F33 Hook 地址表与 20 分钟压测数据 |
+| `docs/PHASE4C_5_RESEARCH_AND_ROADMAP.md` | Phase 4C/4D/5 调研与 V5 路线图 |
 
-## 2. 编译与部署流程
+## 3. 编译与部署流程
 
-1. **编译与静态核验**：
+1. **编译**：
    ```powershell
    cd D:\MyProjects\AI\0_Workbench\ra3fix_v3
-   .\build.ps1
+   cmd /c build_vs.bat
    ```
-   另开一个 Shell（`build.ps1` 会重置 `$env:PATH`）运行：
-   ```powershell
-   python verify_v3_dll.py
-   ```
-   确认退出码为 0、零警告、仅依赖 `KERNEL32.dll` 与 `USER32.dll`（`/MT` 静态 CRT，无动态 VC 运行库依赖）且 Hook 校验全通过。
+   确认 0 error / 0 warning，输出 `d3d9.dll`（246,272 字节，`/MT` 静态 CRT，无额外 VC 运行库依赖）。
 2. **部署**：
    - 将 `d3d9.dll` 复制到 `D:\Games\Red Alert 3\Data\d3d9.dll`（游戏目录内可保留 `d3d9_dxvk.dll` 供 `ChainDXVK=1` 链式加载；`CrashDiag=1` 已自动优先加载系统 `System32\dbghelp.dll`，不依赖游戏目录老版 2005 `dbghelp.dll`）。
-   - 编辑 `D:\Games\Red Alert 3\Data\RA3Fix.ini` 控制开关。
-3. **日常安全配置**（v4.3 默认值，非压测/调试状态必须恢复为此配置）：
+   - 复制 `RA3Fix.ini.template` 为 `D:\Games\Red Alert 3\Data\RA3Fix.ini`。
+3. **日常与联机安全配置**（v4.6.0 推荐模板，所有锁步/优化键与代码默认值 1:1 对齐）：
    ```ini
    [RA3Fix]
    ChainDXVK=1
    BindCCD0=1
+   AffinityMask=0
    HighPriority=1
    EnableSMFix=1
    PathfindOpt=1
+   HashOpt=1
+   SapPairOpt=1
+   AllocBinOpt=0
+   PfOverlapOpt=1
+   AStarOpt=1
+   PfStrategyPoolOpt=1
+   PfQueueExpand=0
+   PfQueueQ2PerFrame=2
+   GridScanOpt=1
+   HeapSortOpt=0
+   PathBackoff=0
+   LanNicFix=1
+   LanFilterVirtual=1
+   LanBindIP=
+   LanExtRule=0
+   ActivePairOpt=1
+   AIGroupOpt=1
+   QuadtreeQueryOpt=1
+   WeaponTargetScanOpt=1
+   AllyAssistTargetOpt=1
+   TeamIdleGroupOpt=1
+   ObjFilterOpt=1
+   AudioNullFix=1
+   TeamUafFix=1
+   ObjLookupNullFix=1
    DesyncLog=1
    CrashDiag=1
    HangWatchdogSec=20
@@ -57,7 +79,18 @@
    AptLog=0
    AptCli=0
    ```
-   > **注意**：`RA3Fix.log` 为追加写入；验证多次运行结果时应只读取文件末尾若干行。v3.4 在多人模式（`gameMode ∈ {1,4,6,7}`）下已硬拦截 `LuaBench` 与对局中 `AptCli`，并自动置位 `0x00CE2F5A` 启用 `-verifyClientCRC` 逐帧 CRC 采集与不同步检测。**多人联机时所有玩家应使用同一版 `d3d9.dll` 并保持 `EnableSMFix`、`PathfindOpt`、`DesyncLog` 配置一致。**
+   > **注意**：`RA3Fix.log` 为追加写入；验证多次运行结果时应只读取文件末尾若干行。多人模式（`gameMode ∈ {1,4,6,7}`）下已硬拦截 `LuaBench`、对局中 `AptCli` 与 `PathBackoff`。`DesyncLog=1` 仅安全挂载逐帧 CRC 环形缓冲（`0x00626782`）与不同步转储（`0x00604498`），**刻意不强制置位 `0x00CE2F5A`（`-verifyClientCRC`）**，避免日冕 Mod 第 0 帧在 `0x0098FAB4` 触发 `XferSave::openBlock` 空指针崩溃。**多人联机时所有玩家应使用同一版 `d3d9.dll` 并保持全部仿真/优化开关一致（尤其 `PfQueueExpand`、`PfQueueQ2PerFrame`、`LanExtRule`、`EnableSMFix`、`PathfindOpt`）。**
+
+## 4. TS-ASTATION 20 分钟 6P 遭遇战实测对比（Retail-1.12，`elapsed_s >= 60.0`）
+
+| 版本 / 压测标签 | 全程均帧 `all` | 末 5 分钟 `l5` | 末 1 分钟 `e1` | `l5_p99` | `e1_p99max` | 备注 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `v46_clean_base_20m` | `20.34` | `10.02` | `7.85` | `135.13 ms` | `160.30 ms` | v4.6 基线 |
+| `v46_step2i_20m` (F30 v2) | `21.07` | `11.64` | `9.05` | `133.51 ms` | `170.35 ms` | Steps 2A–2I |
+| `v46_steam_merge_20m` (beta.2) | `21.15` | `11.38` | `8.67` | `126.53 ms` | `179.95 ms` | 双端合入 + 签名收紧 |
+| **`v46_step2j_r3_20m` (v4.6.0, F30 v3)** | **`21.43`** | **`14.56`** | **`9.50`** | **`107.26 ms`** | **`151.41 ms`** | `shadowHits=127.1M` (`99.99875%`), `0 SKIP` |
+
+> **验证边界说明**：Steam-1.12 全量移植已完成编译与签名校验收紧（F30 在 Steam 端运行 v2），但尚未在 Steam 实机客户端完成运行态冒烟；建议与 Steam 好友联机前先进行一次安装日志与跨端 LAN 冒烟核验。
 
 ## 3. 混合自动化开房与压测流程（房间内 `AptCli` + `LuaBench`）
 
