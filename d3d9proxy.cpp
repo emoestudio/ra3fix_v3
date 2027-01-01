@@ -5182,6 +5182,7 @@ static DWORD              g_f30LiveCells      = 0;
 static volatile LONG      g_f30ShadowEnabled    = 0;
 static volatile LONG      g_f30ShadowDisabled   = 0;
 static volatile LONG      g_f30ShadowDirty      = 0;
+static volatile LONG      g_f30NonOwnerInFlight = 0;
 static volatile LONG      g_f30OwnerTid         = 0;
 static volatile DWORD     g_f30ShadowGen        = 1;
 static volatile DWORD     g_f30LastNonOwnerTick = 0;
@@ -5239,6 +5240,7 @@ static void QuadShadowInit()
     g_f30ShadowEnabled    = 0;
     g_f30ShadowDisabled   = 0;
     g_f30ShadowDirty      = 0;
+    g_f30NonOwnerInFlight = 0;
     g_f30OwnerTid         = 0;
     g_f30ShadowGen        = 1;
     g_f30LastNonOwnerTick = 0;
@@ -5254,7 +5256,7 @@ static void QuadShadowInit()
 
 static void QuadShadowFlushAll()
 {
-    ++g_f30ShadowGen;
+    InterlockedIncrement((volatile LONG*)&g_f30ShadowGen);
     QuadShadowResetAll();
     ++g_f30ShadowFlushes;
 }
@@ -5262,6 +5264,8 @@ static void QuadShadowFlushAll()
 static void QuadShadowTryRearmOnOwner()
 {
     if (g_f30QueryDepth > 0 || g_f30ShadowDisabled || !g_f30ShadowDirty) return;
+    if (InterlockedCompareExchange(&g_f30NonOwnerInFlight, 0, 0) != 0) return;
+    LONG callsSnap = InterlockedCompareExchange(&g_f30NonOwnerCalls, 0, 0);
     DWORD now = GetTickCount();
     DWORD lastTick = g_f30LastNonOwnerTick;
     if ((DWORD)(now - lastTick) < 200u) return;
@@ -5274,11 +5278,11 @@ static void QuadShadowTryRearmOnOwner()
         }
         return;
     }
-    LONG callsSnap = InterlockedCompareExchange(&g_f30NonOwnerCalls, 0, 0);
     QuadShadowFlushAll();
     ++g_f30RearmCount;
     InterlockedExchange(&g_f30ShadowDirty, 0);
-    if (InterlockedCompareExchange(&g_f30NonOwnerCalls, 0, 0) != callsSnap) {
+    if (InterlockedCompareExchange(&g_f30NonOwnerInFlight, 0, 0) != 0 ||
+        InterlockedCompareExchange(&g_f30NonOwnerCalls, 0, 0) != callsSnap) {
         InterlockedExchange(&g_f30ShadowDirty, 1);
         InterlockedIncrement((volatile LONG*)&g_f30ShadowGen);
     } else {
@@ -5287,30 +5291,45 @@ static void QuadShadowTryRearmOnOwner()
     }
 }
 
-static __forceinline bool QuadShadowCheckOwnerThread()
-{
-    if (!g_f30ShadowEnabled || g_f30ShadowDisabled) return false;
-    DWORD tid = __readfsdword(0x24);
-    LONG owner = g_f30OwnerTid;
-    if (owner == (LONG)tid) {
-        if (g_f30ShadowDirty) {
-            QuadShadowTryRearmOnOwner();
-            if (g_f30ShadowDirty || g_f30ShadowDisabled) return false;
+struct QuadMutatorGuard {
+    bool isOwner;
+    bool activeNonOwner;
+    __forceinline QuadMutatorGuard() : isOwner(false), activeNonOwner(false) {
+        if (!g_f30ShadowEnabled || g_f30ShadowDisabled) return;
+        DWORD tid = __readfsdword(0x24);
+        LONG owner = g_f30OwnerTid;
+        if (owner != 0 && owner == (LONG)tid) {
+            if (g_f30ShadowDirty) {
+                QuadShadowTryRearmOnOwner();
+                if (g_f30ShadowDirty || g_f30ShadowDisabled) return;
+            }
+            isOwner = true;
+            return;
         }
-        return true;
+        // Non-owner or pre-owner mutation (e.g. map loader thread before %StartGame):
+        // publish in-flight + dirty + gen BEFORE g_origQuad* so owner queries cannot see stale state.
+        activeNonOwner = true;
+        InterlockedIncrement(&g_f30NonOwnerInFlight);
+        InterlockedIncrement(&g_f30NonOwnerCalls);
+        InterlockedExchange((volatile LONG*)&g_f30LastNonOwnerTick, (LONG)GetTickCount());
+        InterlockedExchange(&g_f30ShadowDirty, 1);
+        InterlockedIncrement((volatile LONG*)&g_f30ShadowGen);
+        if (owner != 0 && InterlockedCompareExchange(&g_f30NonOwnerLogged, 1, 0) == 0) {
+            Log("Feature30 INFO: QuadtreeQueryOpt v3 non-owner mutation (tid=%lu owner=%ld), pausing shadow until quiescence",
+                (unsigned long)tid, (long)owner);
+        }
     }
-    // Non-owner or pre-owner mutation (e.g. map loader thread before %StartGame):
-    // never touch g_f30Cells/g_f30Hash from non-owner; defer flush & re-arm to owner thread.
-    InterlockedIncrement(&g_f30NonOwnerCalls);
-    InterlockedExchange((volatile LONG*)&g_f30LastNonOwnerTick, (LONG)GetTickCount());
-    InterlockedExchange(&g_f30ShadowDirty, 1);
-    InterlockedIncrement((volatile LONG*)&g_f30ShadowGen);
-    if (owner != 0 && InterlockedCompareExchange(&g_f30NonOwnerLogged, 1, 0) == 0) {
-        Log("Feature30 INFO: QuadtreeQueryOpt v3 non-owner mutation (tid=%lu owner=%ld), pausing shadow until quiescence",
-            (unsigned long)tid, (long)owner);
+    __forceinline ~QuadMutatorGuard() {
+        if (activeNonOwner) {
+            // Publish post-mutation timestamp + calls + dirty + gen BEFORE clearing in-flight.
+            InterlockedExchange((volatile LONG*)&g_f30LastNonOwnerTick, (LONG)GetTickCount());
+            InterlockedIncrement(&g_f30NonOwnerCalls);
+            InterlockedExchange(&g_f30ShadowDirty, 1);
+            InterlockedIncrement((volatile LONG*)&g_f30ShadowGen);
+            InterlockedDecrement(&g_f30NonOwnerInFlight);
+        }
     }
-    return false;
-}
+};
 
 static __forceinline QuadShadowCell* QuadShadowLookup(BYTE* curNode)
 {
@@ -5433,15 +5452,16 @@ static __forceinline BYTE* QuadComputeCellNode(BYTE* self, BYTE* entry)
 
 static void __fastcall HookedQuadInsert(void* thisPtr, void* /*edx*/, BYTE* entry)
 {
+    QuadMutatorGuard guard;
     g_origQuadInsert(thisPtr, entry);
-    if (!QuadShadowCheckOwnerThread()) return;
+    if (!guard.isOwner || g_f30ShadowDisabled || g_f30ShadowDirty) return;
 
     BYTE* linkSlot = *(BYTE**)(entry + 0x10);
     BYTE* oldHead  = *(BYTE**)(entry + 0x14);
     if (linkSlot == NULL || oldHead == NULL) return; // single-entry cell
 
     BYTE* curNode = linkSlot - 4;
-    ++g_f30ShadowGen;
+    InterlockedIncrement((volatile LONG*)&g_f30ShadowGen);
 
     QuadShadowCell* sc = QuadShadowLookup(curNode);
     if (sc != NULL) {
@@ -5527,10 +5547,10 @@ static void __fastcall HookedQuadInsert(void* thisPtr, void* /*edx*/, BYTE* entr
 
 static void __fastcall HookedQuadRemove(void* thisPtr, void* /*edx*/, BYTE* entry)
 {
-    bool  track       = QuadShadowCheckOwnerThread();
+    QuadMutatorGuard guard;
     BYTE* curNode     = NULL;
     bool  badPreState = false;
-    if (track && g_f30LiveCells > 0) {
+    if (guard.isOwner && g_f30LiveCells > 0) {
         if (entry != NULL) {
             BYTE* linkSlot = *(BYTE**)(entry + 0x10);
             if (linkSlot != NULL && *(BYTE**)linkSlot == entry) {
@@ -5545,7 +5565,7 @@ static void __fastcall HookedQuadRemove(void* thisPtr, void* /*edx*/, BYTE* entr
 
     g_origQuadRemove(thisPtr, entry);
 
-    if (!track || g_f30ShadowDisabled || g_f30ShadowDirty) return;
+    if (!guard.isOwner || g_f30ShadowDisabled || g_f30ShadowDirty) return;
     if (badPreState) {
         QuadShadowFlushAll();
         return;
@@ -5553,7 +5573,7 @@ static void __fastcall HookedQuadRemove(void* thisPtr, void* /*edx*/, BYTE* entr
     if (curNode != NULL) {
         QuadShadowCell* sc = QuadShadowLookup(curNode);
         if (sc != NULL) {
-            ++g_f30ShadowGen;
+            InterlockedIncrement((volatile LONG*)&g_f30ShadowGen);
             int found = -1;
             for (int i = (int)sc->count - 1; i >= 0; --i) {
                 if (sc->items[i].entry == entry) {
@@ -5580,8 +5600,10 @@ static void __fastcall HookedQuadRemove(void* thisPtr, void* /*edx*/, BYTE* entr
 
 static void __fastcall HookedQuadClear(void* thisPtr, void* /*edx*/)
 {
+    QuadMutatorGuard guard;
     g_origQuadClear(thisPtr);
-    if (!QuadShadowCheckOwnerThread()) return;
+    if (!guard.isOwner || g_f30ShadowDisabled || g_f30ShadowDirty) return;
+    g_f30RearmCount = 0;
     QuadShadowFlushAll();
 }
 
@@ -5652,10 +5674,13 @@ static void QuadtreeQueryImpl(
         DWORD tid = __readfsdword(0x24);
         LONG owner = g_f30OwnerTid;
         if (owner == 0) {
-            LONG prev = InterlockedCompareExchange(&g_f30OwnerTid, (LONG)tid, 0);
-            owner = (prev == 0) ? (LONG)tid : prev;
+            DWORD mainTid = g_mainThreadId;
+            if (mainTid != 0 && tid == mainTid) {
+                LONG prev = InterlockedCompareExchange(&g_f30OwnerTid, (LONG)tid, 0);
+                owner = (prev == 0) ? (LONG)tid : prev;
+            }
         }
-        if (owner == (LONG)tid) {
+        if (owner != 0 && owner == (LONG)tid) {
             if (g_f30ShadowDirty && g_f30QueryDepth == 0) {
                 QuadShadowTryRearmOnOwner();
             }
@@ -5758,15 +5783,15 @@ static void QuadtreeQueryImpl(
                                 if (QuadMode0DistCheck(pos, center, maxDistSq, &dist32)) {
                                     void* obj = QuadPdataGetObj(pdata, devirtGetObj);
                                     if (obj != NULL) {
-                                        if (filter == NULL || ((FilterChainPassFn)0x00994280)(filter, obj)) {
+                                        if (filter == NULL || filterPassFn(filter, obj)) {
                                             QuadResultsAppend(results, obj, dist32, inlineAppend);
                                         }
                                     }
-                                    if (g_f30ShadowGen != gen || g_f30ShadowDisabled || g_f30ShadowDirty) {
-                                        liveResume = *(BYTE**)(curEntry + 0x14);
-                                        ++g_f30ShadowGenBreaks;
-                                        break;
-                                    }
+                                }
+                                if (g_f30ShadowGen != gen || g_f30ShadowDisabled || g_f30ShadowDirty) {
+                                    liveResume = *(BYTE**)(curEntry + 0x14);
+                                    ++g_f30ShadowGenBreaks;
+                                    break;
                                 }
                             }
                             entry = liveResume;
@@ -5859,7 +5884,7 @@ static void QuadtreeQueryImpl(
                                 if (QuadMode1DistCheck(distFn, center, pdata, radius, maxDistSq, &dist32)) {
                                     void* obj = QuadPdataGetObj(pdata, devirtGetObj);
                                     if (obj != NULL) {
-                                        if (filter == NULL || ((FilterChainPassFn)0x00994280)(filter, obj)) {
+                                        if (filter == NULL || filterPassFn(filter, obj)) {
                                             QuadResultsAppend(results, obj, dist32, inlineAppend);
                                         }
                                     }
@@ -5979,16 +6004,16 @@ static void QuadtreeQueryImpl(
                                         float dist32 = _mm_cvtss_f32(_mm_add_ss(_mm_mul_ss(vDx, vDx), _mm_mul_ss(vDy, vDy)));
                                         void* obj = QuadPdataGetObj(pdata, devirtGetObj);
                                         if (obj != NULL) {
-                                            if (filter == NULL || ((FilterChainPassFn)0x00994280)(filter, obj)) {
+                                            if (filter == NULL || filterPassFn(filter, obj)) {
                                                 QuadResultsAppend(results, obj, dist32, inlineAppend);
                                             }
                                         }
-                                        if (g_f30ShadowGen != gen || g_f30ShadowDisabled || g_f30ShadowDirty) {
-                                            liveResume = *(BYTE**)(curEntry + 0x14);
-                                            ++g_f30ShadowGenBreaks;
-                                            break;
-                                        }
                                     }
+                                }
+                                if (g_f30ShadowGen != gen || g_f30ShadowDisabled || g_f30ShadowDirty) {
+                                    liveResume = *(BYTE**)(curEntry + 0x14);
+                                    ++g_f30ShadowGenBreaks;
+                                    break;
                                 }
                             }
                             entry = liveResume;
